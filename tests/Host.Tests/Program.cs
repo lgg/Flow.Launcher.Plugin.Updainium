@@ -96,6 +96,8 @@ try
     }
     var markerPath=Path.Combine(install,"updainium.portable");
     var markerJson=File.ReadAllText(markerPath);
+    File.Delete(markerPath);
+    Check(!real.Discover(new(cli)).Portable,"installed distribution requires no portable marker");
     File.WriteAllText(markerPath,"1");
     await Reject(()=>Task.Run(()=>real.Discover(new(cli))),typeof(FormatException));
     File.WriteAllText(markerPath,markerJson);
@@ -272,6 +274,7 @@ try
     await Until(()=>nativeEvents.Any(e=>e.Results.Any(r=>r.Title=="Updainium request failed")));
     Check(nativeClient.Registrations==1,"conflicting handler never overwritten");
     Check(flow.UnexpectedCalls==0,"no unexpected Flow API calls were hidden by error handling");
+    Check(new[]{client,blocked,missingClient,changedClient,badClient,nativeClient}.All(x=>x.UnexpectedCalls==0),"no unexpected CLI calls were hidden by error handling");
     Console.WriteLine("Host, process and command feedback regression checks passed.");
 }
 finally{Directory.Delete(dir,true);}
@@ -304,6 +307,7 @@ internal sealed class FakeClient:IIntegrationClient
     public bool Missing;
     public bool Removed;
     public int Registrations;
+    public int UnexpectedCalls;
     public string ProtocolState="missing";
     public string[]? LastArgs;
     public TaskCompletionSource<bool> Entered=new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -325,6 +329,7 @@ internal sealed class FakeClient:IIntegrationClient
         if(!interactive&&args.SequenceEqual(new[]{"protocol-status","--json"}))return System.Text.Json.JsonSerializer.Serialize(new{apiVersion=1,state=ProtocolState});
         if(!interactive&&args.SequenceEqual(new[]{"register-protocol"})){Registrations++;ProtocolState="registered";return """{"apiVersion":1,"state":"registered"}""";}
         if(args.SequenceEqual(new[]{"add","https://github.com/owner/repo"})&&interactive)return "";
+        Interlocked.Increment(ref UnexpectedCalls);
         throw new InvalidOperationException("Unexpected fixture arguments: "+string.Join(" ",args));
     }
 }
@@ -332,6 +337,6 @@ internal sealed class FakeClient:IIntegrationClient
 internal static class Fixtures
 {
     public const string Capabilities="""{"apiVersion":1,"appVersion":"1.7.0","scheme":"updainium","readOnly":["list","updates","status"],"interactive":["open","library","add","search","refresh","review","launch","remove","settings"],"directExecutable":true,"portable":true,"protocolRegistration":true,"requiresConfirmation":["launch","remove"]}""";
-    public const string Catalog="""{"apiVersion":1,"state":"ready","total":1,"unknown":0,"updateCount":1,"apps":[{"id":"vlc","name":"VLC","installedVersion":"1","latestVersion":"2","updateState":"update-available","portable":true,"stale":false,"lastCheckedAt":null}]}""";
+    public const string Catalog="""{"apiVersion":1,"state":"ready","total":1,"unknown":0,"updateCount":1,"apps":[{"id":"vlc","name":"VLC","installedVersion":"1","latestVersion":"2","updateState":"update-available","portable":true,"stale":false,"lastCheckedAt":1796803200000}]}""";
     public const string Status="""{"apiVersion":1,"state":"ready","total":1,"unknown":0,"updateCount":1,"apps":[]}""";
 }
