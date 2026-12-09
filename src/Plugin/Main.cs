@@ -153,7 +153,8 @@ public sealed class Main : IAsyncPlugin,ISettingProvider,IResultUpdated,IDisposa
             var catalog=cache.Catalog;
             if(catalog.State=="missing")rows.Add(Info("No catalog yet","Open Updainium and add your first application."));
             if(catalog.State=="partial"||catalog.Unknown>0)rows.Add(Info("Catalog partially checked",catalog.Unknown+" tracked applications have unknown status; some invalid entries may have been omitted. Refresh in Updainium."));
-            foreach(var app in Contract.Filter(updates?catalog.Apps.Where(x=>x.EffectiveState=="update-available"):catalog.Apps,v.Command.Argument))
+            var matches=Contract.Filter(updates?catalog.Apps.Where(x=>x.EffectiveState=="update-available"):catalog.Apps,v.Command.Argument).Take(101).ToArray();
+            foreach(var app in matches.Take(100))
             {
                 var action=v.Command.Verb switch{"update"=>"refresh","launch"=>"launch","remove"=>"remove",_=>"review"};
                 var detail=(app.InstalledVersion??"Not detected")+" → "+(app.LatestVersion??"Unknown")+" · "+app.Detail+(app.Portable?" · Portable":" · Standard");
@@ -161,7 +162,8 @@ public sealed class Main : IAsyncPlugin,ISettingProvider,IResultUpdated,IDisposa
                 if(action=="launch")detail+=" · Confirm launch in Updainium";
                 rows.Add(Interactive(v,app.Name,detail,[action,"--id",app.Id],score:100,expected:cache));
             }
-            if(!rows.Any(x=>x.Score==100))rows.Add(Info("No matching applications",updates?"No confirmed updates match; unknown entries may need refresh.":"Change the filter or open the library."));
+            if(matches.Length>100)rows.Add(Info("More than 100 matches","Refine the filter to see other applications."));
+            if(matches.Length==0)rows.Add(Info("No matching applications",updates?"No confirmed updates match; unknown entries may need refresh.":"Change the filter or open the library."));
         }
         rows.Add(Run(v,cache==null?(updates?"Load available updates":"Load applications"):"Reload catalog",
             "Read local Updainium data; no network check.",ct=>ReadCatalog(v.Config,ct),cache==null?100:75));
@@ -212,6 +214,7 @@ public sealed class Main : IAsyncPlugin,ISettingProvider,IResultUpdated,IDisposa
             Publish(v,_=>[Info("Working…",title,120)]);
             task=Task.Run(()=>work(token),token);
             reply=await task.WaitAsync(token).ConfigureAwait(false);
+            token.ThrowIfCancellationRequested();
             if(ReferenceEquals(Volatile.Read(ref settings),v.Config)&&Volatile.Read(ref disposed)==0)
             {
                 if(reply.Invalidate)ClearCache();
@@ -286,7 +289,7 @@ public sealed class Main : IAsyncPlugin,ISettingProvider,IResultUpdated,IDisposa
         try{context.API.ShowMsgWithButton(title,"Review results",()=>{
             if(Volatile.Read(ref disposed)==0&&ReferenceEquals(Volatile.Read(ref settings),v.Config))
                 context.API.ChangeQuery(v.Keyword+" "+v.Query.Search,false);
-        },detail);}catch(Exception){Notice(title,detail);}
+        },detail);}catch(Exception ex){Log("Review notification failed",ex);Notice(title,detail);}
     }
     private void Log(string message,Exception ex)
     {
