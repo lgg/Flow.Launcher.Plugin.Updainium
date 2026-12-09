@@ -137,7 +137,11 @@ internal sealed class IntegrationClient:IIntegrationClient
         {
             deadline.Cancel();
             // Kill only the console companion: it can have successfully spawned the GUI before a pipe or exit failure.
-            try{if(!p.HasExited)p.Kill();}catch(InvalidOperationException){}catch(System.ComponentModel.Win32Exception){}
+            try{if(!p.HasExited)p.Kill();}
+            catch(InvalidOperationException) when(p.HasExited){}
+            catch(System.ComponentModel.Win32Exception) when(p.HasExited){}
+            catch(System.ComponentModel.Win32Exception ex){System.Diagnostics.Trace.TraceWarning("Could not terminate Updainium CLI: "+ex.NativeErrorCode);}
+            if(!p.HasExited)await p.WaitForExitAsync().ConfigureAwait(false);
             foreach(var task in all)_=task.ContinueWith(t=>{_=t.Exception;},CancellationToken.None,TaskContinuationOptions.OnlyOnFaulted|TaskContinuationOptions.ExecuteSynchronously,TaskScheduler.Default);
         }
     }
