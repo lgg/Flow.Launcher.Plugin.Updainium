@@ -17,6 +17,15 @@ if(args.Length>0)
         case "fail":Environment.ExitCode=4;return;
         case "hang":await Task.Delay(30000);return;
         case "overflow":Console.Error.Write(new string('x',70000));return;
+        case "capabilities":case "list":case "status":case "add":
+            if(Environment.GetEnvironmentVariable("UPDAINIUM_CONFIG_DIR")!=null||Environment.GetEnvironmentVariable("UPDAINIUM_GUI")!=null||!File.Exists(Path.Combine(Environment.CurrentDirectory,"updainium.portable")))
+                throw new InvalidOperationException("Integration process inherited wrong environment or working directory.");
+            if(args.SequenceEqual(new[]{"capabilities","--json"}))Console.Write(Fixtures.Capabilities);
+            else if(args.SequenceEqual(new[]{"list","--json"}))Console.Write(Fixtures.Catalog);
+            else if(args.SequenceEqual(new[]{"status","--json"}))Console.Write(Fixtures.Status);
+            else if(args.SequenceEqual(new[]{"add","https://github.com/owner/repo"}))File.WriteAllText("fixture-request.txt",args[1]);
+            else throw new InvalidOperationException("Unexpected CLI fixture arguments.");
+            return;
         default:throw new InvalidOperationException("Unexpected test process mode.");
     }
 }
@@ -86,11 +95,38 @@ try
         throw new Exception("Expected "+type.Name);
     }
     await Reject(()=>Task.Run(()=>real.Discover(new(otherCli))),typeof(InvalidOperationException));
+    await Reject(()=>Task.Run(()=>real.Discover(new(Path.Combine(install,"missing","updainium-cli.exe")))),typeof(InvalidOperationException));
     await Reject(()=>IntegrationClient.RunProcess(Start("fail"),TimeSpan.FromSeconds(5),default),typeof(InvalidOperationException));
     await Reject(()=>IntegrationClient.RunProcess(Start("hang"),TimeSpan.FromMilliseconds(250),default),typeof(TimeoutException));
     await Reject(()=>IntegrationClient.RunProcess(Start("overflow"),TimeSpan.FromSeconds(5),default),typeof(FormatException));
     using(var cancelled=new CancellationTokenSource(100))
         await Reject(()=>IntegrationClient.RunProcess(Start("hang"),TimeSpan.FromSeconds(10),cancelled.Token),typeof(OperationCanceledException));
+
+    foreach(var file in Directory.EnumerateFiles(AppContext.BaseDirectory,"*",SearchOption.AllDirectories))
+    {
+        var destination=Path.Combine(install,Path.GetRelativePath(AppContext.BaseDirectory,file));
+        Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+        File.Copy(file,destination,true);
+    }
+    File.Copy(Path.Combine(AppContext.BaseDirectory,"Updainium.Host.Tests.exe"),cli,true);
+    var oldConfig=Environment.GetEnvironmentVariable("UPDAINIUM_CONFIG_DIR");
+    var oldGui=Environment.GetEnvironmentVariable("UPDAINIUM_GUI");
+    try
+    {
+        Environment.SetEnvironmentVariable("UPDAINIUM_CONFIG_DIR",Path.Combine(dir,"wrong-catalog"));
+        Environment.SetEnvironmentVariable("UPDAINIUM_GUI",Path.Combine(dir,"wrong-gui.exe"));
+        var actualCaps=Contract.ReadCapabilities(await real.Invoke(connection,["capabilities","--json"],false,default));
+        actualCaps.Require("list",true);
+        Check(Contract.ReadCatalog(await real.Invoke(connection,["list","--json"],false,default),"list").Apps.Single().Id=="vlc","real CLI process boundary reads catalog");
+        Check(Contract.ReadCatalog(await real.Invoke(connection,["status","--json"],false,default),"status").UpdateCount==1,"real CLI process boundary reads status");
+        await real.Invoke(connection,["add","https://github.com/owner/repo"],true,default);
+        Check(File.ReadAllText(Path.Combine(install,"fixture-request.txt"))=="https://github.com/owner/repo","real CLI receives interactive command as separate arguments");
+    }
+    finally
+    {
+        Environment.SetEnvironmentVariable("UPDAINIUM_CONFIG_DIR",oldConfig);
+        Environment.SetEnvironmentVariable("UPDAINIUM_GUI",oldGui);
+    }
 
     var api=DispatchProxy.Create<IPublicAPI,FakeFlow>();
     var flow=(FakeFlow)(object)api;
@@ -229,16 +265,23 @@ internal sealed class FakeClient:IIntegrationClient
     public async Task<string> Invoke(Connection connection,IReadOnlyList<string> args,bool interactive,CancellationToken token)
     {
         Interlocked.Increment(ref Calls);LastArgs=args.ToArray();
-        if(!interactive&&args.SequenceEqual(new[]{"capabilities","--json"}))return """{"apiVersion":1,"appVersion":"1.6.3","scheme":"updainium","readOnly":["list","updates","status"],"interactive":["open","library","add","search","refresh","review","launch","remove","settings"],"directExecutable":true,"portable":true,"requiresConfirmation":["launch","remove"]}""";
+        if(!interactive&&args.SequenceEqual(new[]{"capabilities","--json"}))return Fixtures.Capabilities;
         if(!interactive&&args.SequenceEqual(new[]{"list","--json"}))
         {
             Entered.TrySetResult(true);if(IgnoreCancellation)await Release.Task;else await Release.Task.WaitAsync(token);
             if(Removed)return """{"apiVersion":1,"state":"ready","total":0,"unknown":0,"updateCount":0,"apps":[]}""";
-            return """{"apiVersion":1,"state":"ready","total":1,"unknown":0,"updateCount":1,"apps":[{"id":"vlc","name":"VLC","installedVersion":"1","latestVersion":"2","updateState":"update-available","portable":true,"stale":false,"lastCheckedAt":null}]}""";
+            return Fixtures.Catalog;
         }
         if(args.SequenceEqual(new[]{"review","--id","vlc"})&&interactive)return "";
         if(args.SequenceEqual(new[]{"open"})&&interactive)return "";
         if(args.SequenceEqual(new[]{"add","https://github.com/owner/repo"})&&interactive)return "";
         throw new InvalidOperationException("Unexpected fixture arguments: "+string.Join(" ",args));
     }
+}
+
+internal static class Fixtures
+{
+    public const string Capabilities="""{"apiVersion":1,"appVersion":"1.6.3","scheme":"updainium","readOnly":["list","updates","status"],"interactive":["open","library","add","search","refresh","review","launch","remove","settings"],"directExecutable":true,"portable":true,"requiresConfirmation":["launch","remove"]}""";
+    public const string Catalog="""{"apiVersion":1,"state":"ready","total":1,"unknown":0,"updateCount":1,"apps":[{"id":"vlc","name":"VLC","installedVersion":"1","latestVersion":"2","updateState":"update-available","portable":true,"stale":false,"lastCheckedAt":null}]}""";
+    public const string Status="""{"apiVersion":1,"state":"ready","total":1,"unknown":0,"updateCount":1,"apps":[]}""";
 }
