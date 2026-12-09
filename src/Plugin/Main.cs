@@ -12,11 +12,12 @@ public sealed class Main : IAsyncPlugin,ISettingProvider,IResultUpdated,IDisposa
     private readonly OperationGate gate=new();
     private readonly CancellationToken lifetimeToken;
     private readonly TimeSpan operationTimeout;
+    private static readonly TimeSpan CacheLifetime=TimeSpan.FromSeconds(60);
     private SettingsStore? store;
     private IntegrationSettings settings=new();
     private string? startupError;
     private sealed record View(Query Query,CancellationToken Token,string Keyword,Command Command,IntegrationSettings Config);
-    private sealed record Cached(IntegrationSettings Config,Catalog Catalog,DateTimeOffset Expires,Connection Target);
+    private sealed record Cached(IntegrationSettings Config,Catalog Catalog,long LoadedAt,Connection Target);
     private sealed record Reply(string Title,string Detail,Catalog? Catalog=null,bool Invalidate=false,Connection? Target=null);
     private View? current;
     private Cached? catalogCache;
@@ -90,7 +91,7 @@ public sealed class Main : IAsyncPlugin,ISettingProvider,IResultUpdated,IDisposa
         List<Result> rows;
         if(cmd.Verb!="add"&&(cmd.Argument.Length>1024||cmd.Argument.Any(char.IsControl)))return [Info("Invalid argument","Use a shorter argument without control characters.")];
         if(Volatile.Read(ref startupError) is {} problem&&cmd.Verb!="settings")
-            return [Info("Settings unavailable",problem,120),Nav(v,"Plugin settings","Repair the integration settings.","settings")];
+            return [Info("Settings unavailable",problem,120),SettingsResult(v)];
         switch(cmd.Verb)
         {
             case "help" when cmd.Argument.Length==0:
@@ -104,7 +105,9 @@ public sealed class Main : IAsyncPlugin,ISettingProvider,IResultUpdated,IDisposa
                     Nav(v,"Remove source","Requires confirmation in Updainium.","remove "),
                     Nav(v,"Integration status","Inspect CLI and catalog availability.","status"),
                     Nav(v,"Updainium settings","Open native application settings.","appsettings"),
-                    Nav(v,"Plugin settings","Configure the CLI path.","settings")];break;
+                    SettingsResult(v),
+                    Nav(v,"Search in Updainium","Open the native search view.","appsearch "),
+                    Nav(v,"Protocol registration status","Inspect the selected installation’s URL association.","protocol")];break;
             case "open" when cmd.Argument.Length==0:
                 rows=[Interactive(v,"Open Updainium","Open or restore the desktop app.",["open"])];break;
             case "add":
@@ -119,7 +122,13 @@ public sealed class Main : IAsyncPlugin,ISettingProvider,IResultUpdated,IDisposa
             case "appsettings" when cmd.Argument.Length==0:
                 rows=[Interactive(v,"Open Updainium settings","Open the native settings page.",["settings"])];break;
             case "settings" when cmd.Argument.Length==0:
-                rows=[Info("Plugin settings","Flow Launcher Settings → Plugins → Updainium. Select a portable copy or use automatic discovery.")];break;
+                rows=[SettingsResult(v)];break;
+            case "appsearch":
+                rows=[Interactive(v,"Search in Updainium",cmd.Argument.Length==0?"Open native search.":"Search for "+cmd.Argument,
+                    cmd.Argument.Length==0?["search"]:["search",cmd.Argument])];break;
+            case "protocol" when cmd.Argument.Length==0:
+                rows=[Run(v,"Check protocol registration","Read the selected copy's URL association without changing it.",ct=>Protocol(v.Config,false,ct)),
+                    Run(v,"Register or repair protocol","Explicitly request registration for this copy; conflicts are rejected.",ct=>Protocol(v.Config,true,ct),70)];break;
             case "status" when cmd.Argument.Length==0:
                 rows=[Run(v,"Check integration status","Discover the CLI and inspect the local catalog.",ct=>Status(v.Config,ct))];break;
             case "update" when cmd.Argument.Length==0||cmd.Argument.Equals("all",StringComparison.OrdinalIgnoreCase):
@@ -129,7 +138,7 @@ public sealed class Main : IAsyncPlugin,ISettingProvider,IResultUpdated,IDisposa
             case "list":case "review":case "update":case "launch":case "remove":
                 rows=CatalogRows(v);break;
             default:
-                string[] choices=["open","add","install","list","search","review","updates","update","refresh","library","launch","remove","status","appsettings","settings","help"];
+                string[] choices=["open","add","install","list","search","review","updates","update","refresh","library","launch","remove","status","appsettings","appsearch","protocol","settings","help"];
                 rows=cmd.Argument.Length==0?choices.Where(x=>x.StartsWith(cmd.Verb,StringComparison.OrdinalIgnoreCase))
                     .Select(x=>Nav(v,x,"Complete command",x)).ToList():[];
                 if(rows.Count==0)rows.Add(Info("Unknown command or invalid arguments","Type "+v.Keyword+" help."));
@@ -141,7 +150,7 @@ public sealed class Main : IAsyncPlugin,ISettingProvider,IResultUpdated,IDisposa
     private Cached? Cache(View v)
     {
         var cache=Volatile.Read(ref catalogCache);
-        return cache!=null&&ReferenceEquals(cache.Config,v.Config)&&cache.Expires>DateTimeOffset.UtcNow?cache:null;
+        return cache!=null&&ReferenceEquals(cache.Config,v.Config)&&System.Diagnostics.Stopwatch.GetElapsedTime(cache.LoadedAt)<CacheLifetime?cache:null;
     }
     private List<Result> CatalogRows(View v)
     {
@@ -172,6 +181,8 @@ public sealed class Main : IAsyncPlugin,ISettingProvider,IResultUpdated,IDisposa
     }
 
     private static Result Info(string title,string detail,int score=60)=>new(){Title=title,SubTitle=detail,IcoPath=Icon,Score=score,Action=_=>false};
+    private Result SettingsResult(View v)=>new(){Title="Plugin settings",SubTitle="Open Flow settings → Plugins → Updainium.",IcoPath=Icon,Score=80,
+        Action=_=>{if(IsView(v))context.API.OpenSettingDialog();return false;}};
     private Result Nav(View v,string title,string detail,string command)=>new(){Title=title,SubTitle=detail,IcoPath=Icon,Score=80,
         Action=_=>{if(IsView(v))context.API.ChangeQuery(v.Keyword+" "+command,true);return false;}};
     private Result Interactive(View v,string title,string detail,string[] args,int score=100,Cached? expected=null)=>
@@ -187,7 +198,7 @@ public sealed class Main : IAsyncPlugin,ISettingProvider,IResultUpdated,IDisposa
             if(!IsView(v))return false;
             if(Volatile.Read(ref accepted)!=0)return false;
             if(!gate.TryEnter()){Notice("Updainium","A request is already in progress.");return false;}
-            if(Interlocked.Exchange(ref accepted,1)!=0){gate.Exit();return false;}
+            if(!IsView(v)||Interlocked.Exchange(ref accepted,1)!=0){gate.Exit();return false;}
             long id=Interlocked.Increment(ref serial);
             _=Execute(v,id,title,work);
             return false;
@@ -220,7 +231,7 @@ public sealed class Main : IAsyncPlugin,ISettingProvider,IResultUpdated,IDisposa
                 if(reply.Invalidate)ClearCache();
                 if(reply.Catalog is {} catalog&&reply.Target is {} target)
                 {
-                    var cache=new Cached(v.Config,catalog,DateTimeOffset.UtcNow.AddSeconds(60),target);
+                    var cache=new Cached(v.Config,catalog,System.Diagnostics.Stopwatch.GetTimestamp(),target);
                     Volatile.Write(ref catalogCache,cache);
                 }
             }
@@ -302,7 +313,7 @@ public sealed class Main : IAsyncPlugin,ISettingProvider,IResultUpdated,IDisposa
     private async Task<Reply> Dispatch(IntegrationSettings cfg,string[] args,Cached? expected,CancellationToken ct)
     {
         var connection=client.Discover(cfg);
-        if(expected!=null&&(connection!=expected.Target||expected.Expires<=DateTimeOffset.UtcNow||
+        if(expected!=null&&(connection!=expected.Target||System.Diagnostics.Stopwatch.GetElapsedTime(expected.LoadedAt)>=CacheLifetime||
             !ReferenceEquals(expected,Volatile.Read(ref catalogCache))))
         {ClearCache();throw new InvalidOperationException("The selected installation or catalog changed. Reload the catalog.");}
         if(!ReferenceEquals(Volatile.Read(ref settings),cfg))throw new InvalidOperationException("Settings changed. Run the command again.");
@@ -319,7 +330,10 @@ public sealed class Main : IAsyncPlugin,ISettingProvider,IResultUpdated,IDisposa
                 throw new InvalidOperationException("The selected application changed or disappeared. Reload the catalog.");
         }
         ct.ThrowIfCancellationRequested();
-        if(!ReferenceEquals(Volatile.Read(ref settings),cfg))throw new InvalidOperationException("Settings changed. Run the command again.");
+        if(!ReferenceEquals(Volatile.Read(ref settings),cfg)||client.Discover(cfg)!=connection)
+            throw new InvalidOperationException("The selected installation changed. Run the command again.");
+        if(expected!=null&&!ReferenceEquals(expected,Volatile.Read(ref catalogCache)))
+            throw new InvalidOperationException("The catalog changed. Reload it before dispatch.");
         await client.Invoke(connection,args,true,ct).ConfigureAwait(false);
         return new("Request handed to Updainium","Review the native application window. Delivery does not confirm completion.",Invalidate:true);
     }
@@ -330,6 +344,23 @@ public sealed class Main : IAsyncPlugin,ISettingProvider,IResultUpdated,IDisposa
         var catalog=Contract.ReadCatalog(await client.Invoke(connection,["list","--json"],false,ct).ConfigureAwait(false),"list");
         return new("Catalog loaded",catalog.Total+" tracked · "+catalog.UpdateCount+" updates · "+catalog.Unknown+" unknown ("+catalog.State+")",catalog,Target:connection);
     }
+    private async Task<Reply> Protocol(IntegrationSettings cfg,bool register,CancellationToken ct)
+    {
+        var connection=client.Discover(cfg);
+        await Probe(connection,ct).ConfigureAwait(false);
+        var state=Contract.ReadProtocolStatus(await client.Invoke(connection,["protocol-status","--json"],false,ct).ConfigureAwait(false));
+        if(register)
+        {
+            if(state=="conflict")throw new InvalidOperationException("Another association is registered. It was left unchanged.");
+            ct.ThrowIfCancellationRequested();
+            if(client.Discover(cfg)!=connection)throw new InvalidOperationException("The selected installation changed. Run the command again.");
+            if(state!="registered")
+                state=Contract.ReadProtocolStatus(await client.Invoke(connection,["register-protocol"],false,ct).ConfigureAwait(false));
+            if(state!="registered")throw new InvalidOperationException("Protocol registration did not complete.");
+        }
+        return new("Protocol: "+state,"Registration is optional; the plugin always communicates through the adjacent CLI.");
+    }
+
     private async Task<Reply> Status(IntegrationSettings cfg,CancellationToken ct)
     {
         var connection=client.Discover(cfg);
