@@ -2,6 +2,8 @@ using System.Diagnostics;
 using System.IO;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Text.Json;
+using Updainium.Integration;
 using Microsoft.Win32;
 
 namespace Flow.Launcher.Plugin.Updainium;
@@ -67,6 +69,17 @@ internal sealed class IntegrationClient:IIntegrationClient
         FileStamp? markerStamp;
         try{markerStamp=FileStamp.Read(marker);}
         catch(FileNotFoundException){markerStamp=null;}
+        if(markerStamp.HasValue)
+        {
+            using var stream=new FileStream(marker,FileMode.Open,FileAccess.Read,FileShare.Read);
+            if(stream.Length>4096)throw new FormatException("Invalid portable marker size.");
+            using var document=JsonDocument.Parse(stream);
+            var root=document.RootElement;
+            if(root.ValueKind!=JsonValueKind.Object||!root.TryGetProperty("schema",out var schema)||schema.ValueKind!=JsonValueKind.Number||!schema.TryGetInt32(out int n)||n!=1||
+                !root.TryGetProperty("sourceUrl",out var source)||source.ValueKind!=JsonValueKind.String||source.GetString() is not {} url||
+                !Uri.TryCreate(url,UriKind.Absolute,out var uri)||uri.Host!="github.com"||Command.SourceUrl(url)==null||uri.AbsolutePath.Split('/',StringSplitOptions.RemoveEmptyEntries).Length!=2)
+                throw new FormatException("Updainium 1.7.0 portable package marker is invalid. Extract the complete current package.");
+        }
         return new(gui,cli,FileStamp.Read(gui),FileStamp.Read(cli),markerStamp);
     }
 
