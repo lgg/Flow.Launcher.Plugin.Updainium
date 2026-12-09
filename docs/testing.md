@@ -1,6 +1,6 @@
 # Windows verification
 
-CI runs Core.Tests (actual API v1 fixtures, URL/ID validation, catalog consistency, filter and gate) and Host.Tests (Flow host mock, duplicate dispatch, switching queries, cache invalidation, CLI argument boundaries, timeout/cancellation/overflow and persistence). It packages the plugin and checks version/manifest/ZIP integrity.
+CI runs Core.Tests (actual API v1 fixtures, URL/ID validation, catalog consistency, filter and gate) and Host.Tests (Flow host mock, duplicate dispatch, switching queries, cache invalidation, CLI argument boundaries, timeout/cancellation/overflow, process ownership, late completion recovery, executable discovery, legacy fallback, live WPF theme resources and persistence/corrupt-settings recovery). It packages the plugin and checks version/manifest/ZIP integrity.
 
 Physical smoke tests still required:
 1. Install the artifact in Flow Launcher 2.1+, switch light/dark themes with settings open; inspect focus, caret, buttons, icon and scrolling at small window sizes.
