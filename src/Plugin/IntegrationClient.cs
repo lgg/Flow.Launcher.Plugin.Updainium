@@ -8,10 +8,7 @@ using Updainium.Integration;
 namespace Flow.Launcher.Plugin.Updainium;
 
 internal sealed record IntegrationSettings(string GuiPath="",string CliPath="");
-internal sealed record Connection(string? Gui,string? Cli,bool Registered)
-{
-    internal bool Portable=>Gui!=null&&File.Exists(Path.Combine(Path.GetDirectoryName(Gui)!,"updainium.portable"));
-}
+internal sealed record Connection(string? Gui,string? Cli,bool Registered,bool Portable=false);
 internal interface IIntegrationClient
 {
     Connection Discover(IntegrationSettings settings);
@@ -26,13 +23,17 @@ internal sealed class IntegrationClient:IIntegrationClient
         using var key=root?.OpenSubKey(@"shell\open\command");
         var command=key?.GetValue(null) as string;
         if(root?.GetValue("URL Protocol") is not string||string.IsNullOrWhiteSpace(command))return(false,null);
-        var match=Regex.Match(command,"^\\s*\"([^\"]+)\"\\s+\"?%1\"?\\s*$",RegexOptions.CultureInvariant);
-        if(!match.Success)return(true,null);
-        var path=Environment.ExpandEnvironmentVariables(match.Groups[1].Value);
-        return(true,IsExe(path,"updainium.exe")?Path.GetFullPath(path):null);
+        return(true,RegisteredExecutable(command));
+    }
+    internal static string? RegisteredExecutable(string command)
+    {
+        var match=Regex.Match(command,"^\\s*(?:\"([^\"]+)\"|([^\\s\"]+))\\s+(?:\"%1\"|%1)\\s*$",RegexOptions.CultureInvariant);
+        if(!match.Success)return null;
+        var path=Environment.ExpandEnvironmentVariables(match.Groups[1].Success?match.Groups[1].Value:match.Groups[2].Value);
+        return IsExe(path,"updainium.exe")?Path.GetFullPath(path):null;
     }
     private static bool IsExe(string? value,string name)=>!string.IsNullOrWhiteSpace(value)&&Path.IsPathFullyQualified(value)&&
-        Path.GetFileName(value).Equals(name,StringComparison.OrdinalIgnoreCase)&&File.Exists(value);
+        string.Equals(Path.GetFileName(value),name,StringComparison.OrdinalIgnoreCase)&&File.Exists(value);
     internal static string RequireExe(string value,string name)
     {
         if(!IsExe(value,name))throw new InvalidOperationException("Select an existing absolute path to "+name+" in plugin settings.");
@@ -40,7 +41,7 @@ internal sealed class IntegrationClient:IIntegrationClient
     }
     public Connection Discover(IntegrationSettings settings)
     {
-        var (registered,registeredGui)=Protocol();
+        var (registered,registeredGui)=string.IsNullOrWhiteSpace(settings.GuiPath)&&string.IsNullOrWhiteSpace(settings.CliPath)?Protocol():(false,(string?)null);
         string? gui=string.IsNullOrWhiteSpace(settings.GuiPath)?null:RequireExe(settings.GuiPath,"updainium.exe");
         string? cli=string.IsNullOrWhiteSpace(settings.CliPath)?null:RequireExe(settings.CliPath,"updainium-cli.exe");
         if(cli!=null)
@@ -55,7 +56,7 @@ internal sealed class IntegrationClient:IIntegrationClient
             var adjacent=Path.Combine(Path.GetDirectoryName(gui)!,"updainium-cli.exe");
             if(IsExe(adjacent,"updainium-cli.exe"))cli=adjacent;
         }
-        return new(gui,cli,registered);
+        return new(gui,cli,registered,gui!=null&&File.Exists(Path.Combine(Path.GetDirectoryName(gui)!,"updainium.portable")));
     }
     private static void EnsureTarget(Connection connection)
     {
@@ -84,15 +85,15 @@ internal sealed class IntegrationClient:IIntegrationClient
         {
             var exe=RequireExe(connection.Gui,"updainium.exe");
             var info=new ProcessStartInfo(exe){UseShellExecute=false,WorkingDirectory=Path.GetDirectoryName(exe)!};
+            info.Environment.Remove("UPDAINIUM_CONFIG_DIR");
+            info.Environment.Remove("UPDAINIUM_GUI");
             if(link!=Command.OpenLink)info.ArgumentList.Add(link);
             token.ThrowIfCancellationRequested();
             using var p=Process.Start(info)??throw new InvalidOperationException("Could not start Updainium.");
         }
         else
         {
-            if(!connection.Registered)throw new InvalidOperationException("Install Updainium or select its executable in plugin settings.");
-            token.ThrowIfCancellationRequested();
-            using var p=Process.Start(new ProcessStartInfo(link){UseShellExecute=true});
+            throw new InvalidOperationException(connection.Registered?"The registered protocol handler could not be verified. Select Updainium.exe in plugin settings.":"Install Updainium or select its executable in plugin settings.");
         }
         return Task.CompletedTask;
     }
@@ -113,6 +114,7 @@ internal sealed class IntegrationClient:IIntegrationClient
         token.ThrowIfCancellationRequested();
         using var deadline=CancellationTokenSource.CreateLinkedTokenSource(token);
         deadline.CancelAfter(timeout);
+        deadline.Token.ThrowIfCancellationRequested();
         using var p=Process.Start(info)??throw new InvalidOperationException("Could not start CLI.");
         var ct=deadline.Token;
         var stdout=ReadBounded(p.StandardOutput,16*1024*1024,ct);
@@ -134,7 +136,7 @@ internal sealed class IntegrationClient:IIntegrationClient
         finally
         {
             deadline.Cancel();
-            // The GUI is a separate user-owned process. Never kill its descendants.
+            // Kill only the console companion: it can have successfully spawned the GUI before a pipe or exit failure.
             try{if(!p.HasExited)p.Kill();}catch(InvalidOperationException){}catch(System.ComponentModel.Win32Exception){}
             foreach(var task in all)_=task.ContinueWith(t=>{_=t.Exception;},CancellationToken.None,TaskContinuationOptions.OnlyOnFaulted|TaskContinuationOptions.ExecuteSynchronously,TaskScheduler.Default);
         }
