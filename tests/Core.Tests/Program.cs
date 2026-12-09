@@ -41,6 +41,9 @@ Reject(()=>Contract.ReadCatalog(fixture.Replace("\"updateCount\":1","\"updateCou
 Reject(()=>Contract.ReadCatalog(fixture.Replace("\"stale\":false","\"stale\":true"),"list"));
 Reject(()=>Contract.ReadCatalog(fixture,"updates"));
 Reject(()=>Contract.ReadCatalog("{broken","list"));
+Reject(()=>Contract.ReadCatalog(fixture.Replace("\"apiVersion\":1","\"apiVersion\":2,\"apiVersion\":1"),"list"));
+Reject(()=>Contract.ReadCatalog(fixture.Replace("\"id\":\"vlc\"","\"id\":\"x\",\"id\":\"vlc\""),"list"));
+Reject(()=>Contract.ReadCatalog(fixture.Replace("1796803200000","null"),"list"));
 var gate=new OperationGate();int wins=0;
 Parallel.For(0,100,_=>{if(gate.TryEnter())Interlocked.Increment(ref wins);});
 Check(wins==1&&gate.IsBusy,"single dispatch");gate.Exit();Check(gate.TryEnter(),"release gate");gate.Exit();
