@@ -2,6 +2,8 @@ using System.Diagnostics;
 using System.IO;
 using System.Reflection;
 using System.Text;
+using System.Windows.Controls;
+using System.Windows.Media;
 using Flow.Launcher.Plugin;
 using Flow.Launcher.Plugin.Updainium;
 using Updainium.Integration;
@@ -44,6 +46,31 @@ try
     Check(IntegrationClient.RegisteredExecutable("cmd.exe /c %1")==null,"reject shell handlers");
     var other=Path.Combine(dir,"other");Directory.CreateDirectory(other);
     var otherCli=Path.Combine(other,"updainium-cli.exe");File.WriteAllBytes(otherCli,Array.Empty<byte>());
+    var themeResult=new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+    var themeThread=new Thread(()=>
+    {
+        try
+        {
+            var panel=new SettingsPanel(new(),_=>Task.CompletedTask);
+            var input=(TextBox)panel.FindName("Gui");
+            var button=(Button)panel.FindName("SaveButton");
+            void Theme(Brush foreground,Brush background)
+            {
+                panel.Resources["Color05B"]=foreground;
+                panel.Resources["Color02B"]=background;
+                panel.Resources["Color04B"]=foreground;
+                panel.Resources["Color14B"]=foreground;
+                Check(Equals(input.Foreground,foreground)&&Equals(input.Background,background)&&Equals(input.CaretBrush,foreground),"input follows theme resources");
+                Check(Equals(button.Foreground,foreground)&&Equals(button.Background,background),"button follows theme resources");
+            }
+            Theme(Brushes.Black,Brushes.White);Theme(Brushes.White,Brushes.Black);
+            themeResult.SetResult(true);
+        }
+        catch(Exception ex){themeResult.SetException(ex);}
+    });
+    themeThread.SetApartmentState(ApartmentState.STA);
+    themeThread.IsBackground=true;themeThread.Start();
+    await themeResult.Task.WaitAsync(TimeSpan.FromSeconds(15));
     var exe=Environment.ProcessPath!;
     ProcessStartInfo Start(params string[] args)
     {
@@ -132,6 +159,20 @@ try
     await Until(()=>timed.Any(e=>e.Results.Any(x=>x.Title=="VLC")));
     Check(blocked.Calls==4,"fresh request works after timeout");
 
+    var legacyClient=new FakeClient{Legacy=true};
+    using var legacyPlugin=new Main(legacyClient);
+    await legacyPlugin.InitAsync(new PluginInitContext(metadata,api));
+    var legacyEvents=new System.Collections.Concurrent.ConcurrentQueue<ResultUpdatedEventArgs>();
+    legacyPlugin.ResultsUpdated+=(_,e)=>legacyEvents.Enqueue(e);
+    var add=await legacyPlugin.QueryAsync(Q("add owner/repo"),default);
+    add.First(x=>x.Title.StartsWith("Add https://")).Action(new ActionContext());
+    await Until(()=>legacyEvents.Any(e=>e.Results.Any(r=>r.Title=="Request handed to Updainium")));
+    Check(legacyClient.LastLegacy==Command.AddLink("owner/repo")&&legacyClient.Calls==0,"legacy fallback only uses canonical deep link");
+    var unsupported=await legacyPlugin.QueryAsync(Q("update"),default);
+    unsupported.First(x=>x.Title=="Check all updates").Action(new ActionContext());
+    await Until(()=>legacyEvents.Any(e=>e.Results.Any(r=>r.Title=="Updainium request failed")));
+    Check(legacyClient.Calls==0,"unsupported legacy command never reaches CLI");
+
     File.WriteAllText(Path.Combine(dir,"updainium-integration.json"),"{broken");
     var badClient=new FakeClient();
     using var badPlugin=new Main(badClient);
@@ -158,11 +199,17 @@ internal sealed class FakeClient:IIntegrationClient
 {
     public int Calls;
     public bool IgnoreCancellation;
+    public bool Legacy;
+    public string? LastLegacy;
     public string[]? LastArgs;
     public TaskCompletionSource<bool> Entered=new(TaskCreationOptions.RunContinuationsAsynchronously);
     public TaskCompletionSource<bool> Release=new(TaskCreationOptions.RunContinuationsAsynchronously);
-    public Connection Discover(IntegrationSettings settings)=>new("gui","cli",false);
-    public Task OpenLegacy(Connection connection,string link,CancellationToken token)=>throw new InvalidOperationException("Unexpected legacy call in CLI fixture.");
+    public Connection Discover(IntegrationSettings settings)=>new("gui",Legacy?null:"cli",false);
+    public Task OpenLegacy(Connection connection,string link,CancellationToken token)
+    {
+        if(!Legacy)throw new InvalidOperationException("Unexpected legacy call in CLI fixture.");
+        token.ThrowIfCancellationRequested();LastLegacy=link;return Task.CompletedTask;
+    }
     public async Task<string> Invoke(Connection connection,IReadOnlyList<string> args,bool interactive,CancellationToken token)
     {
         Interlocked.Increment(ref Calls);LastArgs=args.ToArray();
