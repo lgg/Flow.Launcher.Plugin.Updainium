@@ -12,7 +12,7 @@ public sealed record Command(string Verb, string Argument)
         var split = value.IndexOfAny([' ', '\t', '\r', '\n']);
         var verb = (split < 0 ? value : value[..split]).ToLowerInvariant();
         var arg = split < 0 ? "" : value[(split + 1)..].Trim();
-        return new(verb switch { "install" => "add", "search" => "list", "updates" => "review", _ => verb }, arg);
+        return new(verb switch { "install" => "add", "search" => "list", "updates" => "review", "refresh" => "update", _ => verb }, arg);
     }
 
     public static string? SourceUrl(string input)
@@ -20,7 +20,7 @@ public sealed record Command(string Verb, string Argument)
         if (input.Length > 4096 || input.Any(x=>char.IsControl(x)||char.IsWhiteSpace(x)) || input.Contains('\\')) return null;
         if (Regex.IsMatch(input, @"^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$"))
             input = "https://github.com/" + input;
-        if (!Uri.TryCreate(input, UriKind.Absolute, out var url) || url.Scheme != "https" ||
+        if (!input.StartsWith("https://",StringComparison.OrdinalIgnoreCase) || !Uri.TryCreate(input, UriKind.Absolute, out var url) || url.Scheme != "https" ||
             url.Host.Length == 0 || !string.IsNullOrEmpty(url.UserInfo) || !string.IsNullOrEmpty(url.Fragment) ||
             !string.IsNullOrEmpty(url.Query) || url.AbsolutePath.Split('/',StringSplitOptions.RemoveEmptyEntries).Length < 2 || input.Contains('?') || input.Contains('#') || input.Split('/').Any(s=>Uri.UnescapeDataString(s) is "." or "..") || System.Text.Encoding.UTF8.GetByteCount(url.AbsoluteUri)>4096) return null;
         return url.AbsoluteUri;
@@ -36,7 +36,7 @@ public sealed record Command(string Verb, string Argument)
     public static bool ValidId(string? id)=>id is {Length:>0 and <=128} && id.All(c=>char.IsAsciiLetterOrDigit(c)||c is '-' or '_' or '.');
 }
 
-public sealed record AppRow(string Id,string Name,string? InstalledVersion,string? LatestVersion,string UpdateState,bool Portable,bool Stale)
+public sealed record AppRow(string Id,string Name,string? InstalledVersion,string? LatestVersion,string UpdateState,bool Portable,bool Stale,string? SourceUrl=null,long? LastCheckedAt=null)
 {
     public string EffectiveState=>Stale?"unknown":UpdateState;
     public string Detail=>EffectiveState switch{"update-available"=>"Update available","up-to-date"=>"Up to date","not-installed"=>"Not installed",_=>Stale?"Stale — refresh in Updainium":"Unknown"};
@@ -44,7 +44,10 @@ public sealed record AppRow(string Id,string Name,string? InstalledVersion,strin
 public sealed record Catalog(string State,int Total,int Unknown,int UpdateCount,IReadOnlyList<AppRow> Apps);
 public sealed record Capabilities(string AppVersion,IReadOnlySet<string> ReadOnly,IReadOnlySet<string> Interactive)
 {
-    public void Require(string verb,bool read)=>_ = (read?ReadOnly:Interactive).Contains(verb)?true:throw new InvalidOperationException("CLI does not support "+verb+".");
+    public void Require(string verb,bool read)
+    {
+        if (!(read?ReadOnly:Interactive).Contains(verb)) throw new InvalidOperationException("CLI does not support "+verb+".");
+    }
 }
 public static class Contract
 {
@@ -58,7 +61,7 @@ public static class Contract
     private static string? Text(JsonElement row,string key,int max)
     {
         if(!row.TryGetProperty(key,out var v)||v.ValueKind==JsonValueKind.Null)return null;
-        if(v.ValueKind!=JsonValueKind.String||v.GetString() is not {} s||string.IsNullOrWhiteSpace(s)||s.Length>max||s.Any(char.IsControl))throw new FormatException("Invalid field: "+key);
+        if(v.ValueKind!=JsonValueKind.String||v.GetString() is not {} s||s.Length==0||s.Length>max||s.Any(char.IsControl))throw new FormatException("Invalid field: "+key);
         return s;
     }
     private static bool Bool(JsonElement row,string key)=>row.TryGetProperty(key,out var v)&&v.ValueKind is JsonValueKind.True or JsonValueKind.False?v.GetBoolean():throw new FormatException("Invalid boolean: "+key);
@@ -67,7 +70,7 @@ public static class Contract
     {
         if(!root.TryGetProperty(key,out var v)||v.ValueKind!=JsonValueKind.Array||v.GetArrayLength()>64)throw new FormatException("Invalid capability list.");
         var result=new HashSet<string>(StringComparer.Ordinal);
-        foreach(var x in v.EnumerateArray())if(x.ValueKind!=JsonValueKind.String||x.GetString() is not {Length:>0 and <=64} verb||!result.Add(verb))throw new FormatException("Invalid capability.");
+        foreach(var x in v.EnumerateArray())if(x.ValueKind!=JsonValueKind.String||x.GetString() is not {Length:>0 and <=64} verb||!verb.All(c=>char.IsAsciiLetterLower(c)||c=='-')||!result.Add(verb))throw new FormatException("Invalid capability.");
         return result;
     }
     public static Capabilities ReadCapabilities(string json)
@@ -93,7 +96,16 @@ public static class Contract
             var installed=Text(row,"installedVersion",256);var latest=Text(row,"latestVersion",256);
             if((update is "up-to-date" or "update-available")&&(installed==null||latest==null))throw new FormatException("Missing versions.");
             if(update=="not-installed"&&installed!=null)throw new FormatException("Invalid installed state.");
-            rows.Add(new(id!,name,installed,latest,update,Bool(row,"portable"),Bool(row,"stale")));
+            var source=Text(row,"sourceUrl",4096);
+            if(source!=null && Command.SourceUrl(source)==null)throw new FormatException("Invalid catalog source URL.");
+            long? checkedAt=null;
+            if(row.TryGetProperty("lastCheckedAt",out var timestamp)&&timestamp.ValueKind!=JsonValueKind.Null)
+            {
+                if(timestamp.ValueKind!=JsonValueKind.Number||!timestamp.TryGetInt64(out long n)||n<0||n>253402300799999)
+                    throw new FormatException("Invalid check timestamp.");
+                checkedAt=n;
+            }
+            rows.Add(new(id!,name,installed,latest,update,Bool(row,"portable"),Bool(row,"stale"),source,checkedAt));
             if(rows.Count>10000)throw new FormatException("Catalog too large.");
         }
         int expected=verb=="list"?total:verb=="updates"?updates:0;
@@ -107,6 +119,6 @@ public static class Contract
         bool portable=words.RemoveAll(x=>x.Equals("portable",StringComparison.OrdinalIgnoreCase))>0;
         bool standard=words.RemoveAll(x=>x.Equals("standard",StringComparison.OrdinalIgnoreCase))>0;
         string filter=string.Join(" ",words);
-        return rows.Where(x=>(!portable||x.Portable)&&(!standard||!x.Portable)&&(x.Name.Contains(filter,StringComparison.OrdinalIgnoreCase)||x.Id.Contains(filter,StringComparison.OrdinalIgnoreCase))).OrderBy(x=>x.Name,StringComparer.OrdinalIgnoreCase).ThenBy(x=>x.Id,StringComparer.Ordinal).Take(100);
+        return rows.Where(x=>(!portable||x.Portable)&&(!standard||!x.Portable)&&(x.Name.Contains(filter,StringComparison.OrdinalIgnoreCase)||x.Id.Contains(filter,StringComparison.OrdinalIgnoreCase)||(x.SourceUrl?.Contains(filter,StringComparison.OrdinalIgnoreCase)??false))).OrderBy(x=>x.Name,StringComparer.OrdinalIgnoreCase).ThenBy(x=>x.Id,StringComparer.Ordinal).Take(100);
     }
 }

@@ -10,8 +10,8 @@ public sealed class Main : IAsyncPlugin,ISettingProvider,IResultUpdated,IDisposa
     private readonly IIntegrationClient client;
     private readonly CancellationTokenSource lifetime=new();
     private readonly OperationGate gate=new();
-    private readonly SemaphoreSlim saveGate=new(1,1);
     private readonly CancellationToken lifetimeToken;
+    private readonly TimeSpan operationTimeout;
     private SettingsStore? store;
     private IntegrationSettings settings=new();
     private string? startupError;
@@ -25,7 +25,7 @@ public sealed class Main : IAsyncPlugin,ISettingProvider,IResultUpdated,IDisposa
     public event ResultUpdatedEventHandler? ResultsUpdated;
 
     public Main():this(new IntegrationClient()){}
-    internal Main(IIntegrationClient client){this.client=client;lifetimeToken=lifetime.Token;}
+    internal Main(IIntegrationClient client,TimeSpan? timeout=null){this.client=client;lifetimeToken=lifetime.Token;operationTimeout=timeout??TimeSpan.FromSeconds(25);}
 
     public async Task InitAsync(PluginInitContext ctx)
     {
@@ -37,19 +37,27 @@ public sealed class Main : IAsyncPlugin,ISettingProvider,IResultUpdated,IDisposa
             store=new(directory);
             Volatile.Write(ref settings,await Task.Run(store.Load).ConfigureAwait(false));
         }
-        catch{Volatile.Write(ref startupError,"Could not load plugin settings. Review and save the executable paths.");}
+        catch(Exception ex){Volatile.Write(ref startupError,"Could not load plugin settings. Review and save the executable paths.");Log("Settings load failed",ex);}
     }
     public Control CreateSettingPanel()=>new SettingsPanel(Volatile.Read(ref settings),Save);
     internal async Task Save(IntegrationSettings value)
     {
-        await saveGate.WaitAsync(lifetimeToken).ConfigureAwait(false);
+        lifetimeToken.ThrowIfCancellationRequested();
+        if(!gate.TryEnter())throw new InvalidOperationException("An Updainium request is running. Try saving again when it finishes.");
         try
         {
             var target=store??throw new InvalidOperationException("Plugin settings directory is unavailable.");
-            await Task.Run(()=>{client.Discover(value);target.Save(value);},lifetimeToken).ConfigureAwait(false);
+            await Task.Run(()=>{client.Discover(value);lifetimeToken.ThrowIfCancellationRequested();target.Save(value);},lifetimeToken).ConfigureAwait(false);
             Volatile.Write(ref settings,value);ClearCache();Volatile.Write(ref startupError,null);
         }
-        finally{saveGate.Release();}
+        finally{gate.Exit();RefreshCurrentSettings();}
+    }
+    private void RefreshCurrentSettings()
+    {
+        var old=Volatile.Read(ref current);
+        if(old==null||old.Token.IsCancellationRequested||Volatile.Read(ref disposed)!=0)return;
+        var fresh=old with{Config=Volatile.Read(ref settings)};
+        if(ReferenceEquals(Interlocked.CompareExchange(ref current,fresh,old),old))Publish(fresh,Build(fresh));
     }
     public void Dispose()
     {
@@ -72,6 +80,8 @@ public sealed class Main : IAsyncPlugin,ISettingProvider,IResultUpdated,IDisposa
         var cmd=v.Command;
         List<Result> rows;
         if(cmd.Verb!="add"&&(cmd.Argument.Length>1024||cmd.Argument.Any(char.IsControl)))return [Info("Invalid argument","Use a shorter argument without control characters.")];
+        if(Volatile.Read(ref startupError) is {} problem&&cmd.Verb!="settings")
+            return [Info("Settings unavailable",problem,120),Nav(v,"Plugin settings","Repair the integration settings.","settings")];
         switch(cmd.Verb)
         {
             case "help" when cmd.Argument.Length==0:
@@ -110,7 +120,7 @@ public sealed class Main : IAsyncPlugin,ISettingProvider,IResultUpdated,IDisposa
             case "list":case "review":case "update":case "launch":case "remove":
                 rows=CatalogRows(v);break;
             default:
-                string[] choices=["open","add","install","list","search","review","updates","update","library","launch","remove","status","appsettings","settings","help"];
+                string[] choices=["open","add","install","list","search","review","updates","update","refresh","library","launch","remove","status","appsettings","settings","help"];
                 rows=cmd.Argument.Length==0?choices.Where(x=>x.StartsWith(cmd.Verb,StringComparison.OrdinalIgnoreCase))
                     .Select(x=>Nav(v,x,"Complete command",x)).ToList():[];
                 if(rows.Count==0)rows.Add(Info("Unknown command or invalid arguments","Type "+v.Keyword+" help."));
@@ -141,7 +151,7 @@ public sealed class Main : IAsyncPlugin,ISettingProvider,IResultUpdated,IDisposa
                 var detail=(app.InstalledVersion??"Not detected")+" → "+(app.LatestVersion??"Unknown")+" · "+app.Detail+(app.Portable?" · Portable":" · Standard");
                 if(action=="remove")detail+=" · Confirm removal in Updainium";
                 if(action=="launch")detail+=" · Confirm launch in Updainium";
-                rows.Add(Interactive(v,app.Name,detail,[action,"--id",app.Id],score:100,expected:cache.Target));
+                rows.Add(Interactive(v,app.Name,detail,[action,"--id",app.Id],score:100,expected:cache));
             }
             if(!rows.Any(x=>x.Score==100))rows.Add(Info("No matching applications",verb=="updates"?"No confirmed updates match; unknown entries may need refresh.":"Change the filter or open the library."));
         }
@@ -154,20 +164,26 @@ public sealed class Main : IAsyncPlugin,ISettingProvider,IResultUpdated,IDisposa
     private static Result Info(string title,string detail,int score=60)=>new(){Title=title,SubTitle=detail,IcoPath=Icon,Score=score,Action=_=>false};
     private Result Nav(View v,string title,string detail,string command)=>new(){Title=title,SubTitle=detail,IcoPath=Icon,Score=80,
         Action=_=>{if(IsView(v))context.API.ChangeQuery(v.Keyword+" "+command,true);return false;}};
-    private Result Interactive(View v,string title,string detail,string[] args,string? legacy=null,int score=100,Connection? expected=null)=>
+    private Result Interactive(View v,string title,string detail,string[] args,string? legacy=null,int score=100,Cached? expected=null)=>
         Run(v,title,detail,ct=>Dispatch(v.Config,args,legacy,expected,ct),score);
-    private Result Run(View v,string title,string detail,Func<CancellationToken,Task<Reply>> work,int score=100)=>new()
+    private Result Run(View v,string title,string detail,Func<CancellationToken,Task<Reply>> work,int score=100)
     {
+        int accepted=0;
+        return new Result
+        {
         Title=title,SubTitle=detail,IcoPath=Icon,Score=score,
         Action=actionContext=>
         {
             if(!IsView(v))return false;
+            if(Volatile.Read(ref accepted)!=0)return false;
             if(!gate.TryEnter()){Notice("Updainium","A request is already in progress.");return false;}
+            if(Interlocked.Exchange(ref accepted,1)!=0){gate.Exit();return false;}
             long id=Interlocked.Increment(ref serial);
             _=Execute(v,id,title,work);
             return false;
         }
-    };
+        };
+    }
     private bool IsView(View v)=>Volatile.Read(ref disposed)==0&&!v.Token.IsCancellationRequested&&
         ReferenceEquals(Volatile.Read(ref current),v)&&ReferenceEquals(Volatile.Read(ref settings),v.Config);
     private View? Matching(View original)
@@ -180,13 +196,14 @@ public sealed class Main : IAsyncPlugin,ISettingProvider,IResultUpdated,IDisposa
     private async Task Execute(View v,long id,string title,Func<CancellationToken,Task<Reply>> work)
     {
         using var deadline=CancellationTokenSource.CreateLinkedTokenSource(lifetimeToken);
-        deadline.CancelAfter(TimeSpan.FromSeconds(25));
+        deadline.CancelAfter(operationTimeout);
+        var token=deadline.Token;
         Reply? reply=null;string? error=null;Task<Reply>? task=null;
         try
         {
             Publish(v,[Info("Working…",title,120)]);
-            task=Task.Run(()=>work(deadline.Token),deadline.Token);
-            reply=await task.WaitAsync(deadline.Token).ConfigureAwait(false);
+            task=Task.Run(()=>work(token),token);
+            reply=await task.WaitAsync(token).ConfigureAwait(false);
             if(ReferenceEquals(Volatile.Read(ref settings),v.Config)&&Volatile.Read(ref disposed)==0)
             {
                 if(reply.Invalidate)ClearCache();
@@ -201,11 +218,21 @@ public sealed class Main : IAsyncPlugin,ISettingProvider,IResultUpdated,IDisposa
         {
             error=ex is TimeoutException or OperationCanceledException?"Request timed out. Check Updainium before retrying.":
                 ex is InvalidOperationException or FormatException or ArgumentException?ex.Message:"Could not contact Updainium. Check the executable paths.";
-            if(Volatile.Read(ref disposed)==0)context.API.LogWarn(nameof(Main),"External request failed: "+ex.GetType().Name);
+            if(Volatile.Read(ref disposed)==0)Log("External request failed",ex);
+            if(task is {IsCompleted:false})
+            {
+                // Cancellation cannot retract a Windows process launch already in progress.
+                // Keep the operation lease until the worker has actually stopped.
+                var pending=Matching(v);
+                if(pending!=null)Publish(pending,[Info("Request timed out",error+" Waiting for the outstanding call to return.",120)]);
+                else Notice("Updainium request timed out",error+" An outstanding call is still running.");
+                try{await task.ConfigureAwait(false);}catch(Exception late){Log("Outstanding request ended",late);}
+            }
+            ClearCache();
         }
         finally
         {
-            if(task!=null)_=task.ContinueWith(t=>{_=t.Exception;},CancellationToken.None,TaskContinuationOptions.OnlyOnFaulted|TaskContinuationOptions.ExecuteSynchronously,TaskScheduler.Default);
+            if(task is {IsFaulted:true})_ = task.Exception;
             gate.Exit();
         }
         if(Volatile.Read(ref disposed)!=0||Volatile.Read(ref serial)!=id)return;
@@ -230,12 +257,12 @@ public sealed class Main : IAsyncPlugin,ISettingProvider,IResultUpdated,IDisposa
     {
         if(!IsView(v))return;
         try{ResultsUpdated?.Invoke(this,new ResultUpdatedEventArgs{Query=v.Query,Token=v.Token,Results=rows});}
-        catch(Exception ex){context.API.LogWarn(nameof(Main),"Result feedback failed: "+ex.GetType().Name);}
+        catch(Exception ex){Log("Result feedback failed",ex);}
     }
     private void Notice(string title,string detail)
     {
         if(Volatile.Read(ref disposed)!=0)return;
-        try{context.API.ShowMsg(title,detail);}catch(Exception ex){context.API.LogWarn(nameof(Main),"Notification failed: "+ex.GetType().Name);}
+        try{context.API.ShowMsg(title,detail);}catch(Exception ex){Log("Notification failed",ex);}
     }
     private void ReviewNotice(string title,string detail,View v)
     {
@@ -245,13 +272,20 @@ public sealed class Main : IAsyncPlugin,ISettingProvider,IResultUpdated,IDisposa
                 context.API.ChangeQuery(v.Keyword+" "+v.Query.Search,true);
         },detail);}catch(Exception){Notice(title,detail);}
     }
+    private void Log(string message,Exception ex)
+    {
+        if(Volatile.Read(ref disposed)!=0)return;
+        try{context.API.LogWarn(nameof(Main),message+": "+ex.GetType().Name);}catch(Exception loggingError){System.Diagnostics.Trace.TraceWarning(message+": "+ex.GetType().Name+" (host log: "+loggingError.GetType().Name+")");}
+    }
     private void ClearCache(){Volatile.Write(ref listCache,null);Volatile.Write(ref updatesCache,null);}
     private async Task<Capabilities> Probe(Connection connection,CancellationToken ct)=>
         Contract.ReadCapabilities(await client.Invoke(connection,["capabilities","--json"],false,ct).ConfigureAwait(false));
-    private async Task<Reply> Dispatch(IntegrationSettings cfg,string[] args,string? legacy,Connection? expected,CancellationToken ct)
+    private async Task<Reply> Dispatch(IntegrationSettings cfg,string[] args,string? legacy,Cached? expected,CancellationToken ct)
     {
         var connection=client.Discover(cfg);
-        if(expected!=null&&connection!=expected){ClearCache();throw new InvalidOperationException("The selected installation changed. Reload the catalog.");}
+        if(expected!=null&&(connection!=expected.Target||expected.Expires<=DateTimeOffset.UtcNow||
+            (!ReferenceEquals(expected,Volatile.Read(ref listCache))&&!ReferenceEquals(expected,Volatile.Read(ref updatesCache)))))
+        {ClearCache();throw new InvalidOperationException("The selected installation or catalog changed. Reload the catalog.");}
         if(!ReferenceEquals(Volatile.Read(ref settings),cfg))throw new InvalidOperationException("Settings changed. Run the command again.");
         if(connection.Cli==null)
         {
@@ -277,8 +311,8 @@ public sealed class Main : IAsyncPlugin,ISettingProvider,IResultUpdated,IDisposa
     private async Task<Reply> Status(IntegrationSettings cfg,CancellationToken ct)
     {
         var connection=client.Discover(cfg);
-        var mode=connection.Portable?"Portable":connection.Gui!=null?"Installed / explicit GUI":connection.Registered?"Registered protocol":"Not detected";
-        if(connection.Cli==null)return new("Integration: "+mode,"CLI unavailable. Open/add URL use legacy compatibility; other actions require API v1.");
+        var mode=connection.Portable?"Portable":connection.Gui!=null?"Installed / explicit GUI":connection.Registered?"Unverified protocol handler":"Not detected";
+        if(connection.Cli==null)return new("Integration: "+mode,connection.Gui==null?"Select Updainium.exe in plugin settings. No verified executable found.":"CLI unavailable. Open/add URL use legacy compatibility; other actions require API v1.");
         var caps=await Probe(connection,ct).ConfigureAwait(false);caps.Require("status",true);
         var catalog=Contract.ReadCatalog(await client.Invoke(connection,["status","--json"],false,ct).ConfigureAwait(false),"status");
         return new("Updainium "+caps.AppVersion+" · "+mode,"API v1 · catalog "+catalog.State+" · "+catalog.Total+" tracked · "+catalog.UpdateCount+" updates · "+catalog.Unknown+" unknown");

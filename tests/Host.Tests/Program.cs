@@ -2,6 +2,8 @@ using System.Diagnostics;
 using System.IO;
 using System.Reflection;
 using System.Text;
+using System.Windows.Controls;
+using System.Windows.Media;
 using Flow.Launcher.Plugin;
 using Flow.Launcher.Plugin.Updainium;
 using Updainium.Integration;
@@ -15,6 +17,7 @@ if(args.Length>0)
         case "fail":Environment.ExitCode=4;return;
         case "hang":await Task.Delay(30000);return;
         case "overflow":Console.Error.Write(new string('x',70000));return;
+        default:throw new InvalidOperationException("Unexpected test process mode.");
     }
 }
 static void Check(bool ok,string message){if(!ok)throw new Exception(message);}
@@ -28,6 +31,46 @@ try
     File.WriteAllText(Path.Combine(dir,"updainium-integration.json"),"""{"GuiPath":null,"CliPath":null}""");
     Check(store.Load()==new IntegrationSettings(),"null settings normalized");
     store.Save(new());
+    var install=Path.Combine(dir,"portable with spaces");
+    Directory.CreateDirectory(install);
+    var gui=Path.Combine(install,"updainium.exe");
+    var cli=Path.Combine(install,"updainium-cli.exe");
+    File.WriteAllBytes(gui,Array.Empty<byte>());File.WriteAllBytes(cli,Array.Empty<byte>());
+    File.WriteAllText(Path.Combine(install,"updainium.portable"),"1");
+    var real=new IntegrationClient();
+    var connection=real.Discover(new(gui,""));
+    Check(connection.Gui==gui&&connection.Cli==cli&&connection.Portable,"adjacent portable companion discovery");
+    Check(real.Discover(new("",cli))==connection,"CLI-only selection resolves adjacent GUI");
+    Check(IntegrationClient.RegisteredExecutable("\""+gui+"\" \"%1\"")==gui,"quoted protocol executable");
+    Check(IntegrationClient.RegisteredExecutable("\""+gui+"\" \"%1\" extra")==null,"reject unrelated protocol arguments");
+    Check(IntegrationClient.RegisteredExecutable("cmd.exe /c %1")==null,"reject shell handlers");
+    var other=Path.Combine(dir,"other");Directory.CreateDirectory(other);
+    var otherCli=Path.Combine(other,"updainium-cli.exe");File.WriteAllBytes(otherCli,Array.Empty<byte>());
+    var themeResult=new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+    var themeThread=new Thread(()=>
+    {
+        try
+        {
+            var panel=new SettingsPanel(new(),_=>Task.CompletedTask);
+            var input=(TextBox)panel.FindName("Gui");
+            var button=(Button)panel.FindName("SaveButton");
+            void Theme(Brush foreground,Brush background)
+            {
+                panel.Resources["Color05B"]=foreground;
+                panel.Resources["Color02B"]=background;
+                panel.Resources["Color04B"]=foreground;
+                panel.Resources["Color14B"]=foreground;
+                Check(Equals(input.Foreground,foreground)&&Equals(input.Background,background)&&Equals(input.CaretBrush,foreground),"input follows theme resources");
+                Check(Equals(button.Foreground,foreground)&&Equals(button.Background,background),"button follows theme resources");
+            }
+            Theme(Brushes.Black,Brushes.White);Theme(Brushes.White,Brushes.Black);
+            themeResult.SetResult(true);
+        }
+        catch(Exception ex){themeResult.SetException(ex);}
+    });
+    themeThread.SetApartmentState(ApartmentState.STA);
+    themeThread.IsBackground=true;themeThread.Start();
+    await themeResult.Task.WaitAsync(TimeSpan.FromSeconds(15));
     var exe=Environment.ProcessPath!;
     ProcessStartInfo Start(params string[] args)
     {
@@ -42,6 +85,7 @@ try
         try{await action();}catch(Exception e) when(type.IsInstanceOfType(e)){return;}
         throw new Exception("Expected "+type.Name);
     }
+    await Reject(()=>Task.Run(()=>real.Discover(new(gui,otherCli))),typeof(InvalidOperationException));
     await Reject(()=>IntegrationClient.RunProcess(Start("fail"),TimeSpan.FromSeconds(5),default),typeof(InvalidOperationException));
     await Reject(()=>IntegrationClient.RunProcess(Start("hang"),TimeSpan.FromMilliseconds(250),default),typeof(TimeoutException));
     await Reject(()=>IntegrationClient.RunProcess(Start("overflow"),TimeSpan.FromSeconds(5),default),typeof(FormatException));
@@ -65,7 +109,7 @@ try
     }
     async Task Until(Func<bool> done)
     {
-        var deadline=DateTime.UtcNow.AddSeconds(5);
+        var deadline=DateTime.UtcNow.AddSeconds(10);
         while(!done()&&DateTime.UtcNow<deadline)await Task.Delay(20);
         Check(done(),"operation did not complete");
     }
@@ -86,8 +130,57 @@ try
     app.Action(new ActionContext());
     await Until(()=>client.LastArgs?.SequenceEqual(new[]{"review","--id","vlc"})==true);
     await Until(()=>changes.Any(e=>e.Results.Any(r=>r.Title=="Request handed to Updainium")));
+    int calls=client.Calls;
+    app.Action(new ActionContext());
+    Check(client.Calls==calls,"obsolete selected row cannot dispatch again");
     var after=await plugin.QueryAsync(Q("list"),default);
     Check(!after.Any(x=>x.Title=="VLC"),"interactive review invalidates stale cache");
+
+    var blocked=new FakeClient{IgnoreCancellation=true};
+    using var timeoutPlugin=new Main(blocked,TimeSpan.FromSeconds(1));
+    await timeoutPlugin.InitAsync(new PluginInitContext(metadata,api));
+    var timed=new System.Collections.Concurrent.ConcurrentQueue<ResultUpdatedEventArgs>();
+    timeoutPlugin.ResultsUpdated+=(_,e)=>timed.Enqueue(e);
+    var timeoutQuery=Q("list");
+    var initial=await timeoutPlugin.QueryAsync(timeoutQuery,default);
+    initial.First(x=>x.Title=="Load applications").Action(new ActionContext());
+    await Until(()=>blocked.Entered.Task.IsCompleted);
+    await Until(()=>timed.Any(e=>e.Results.Any(x=>x.Title=="Request timed out")));
+    var during=await timeoutPlugin.QueryAsync(Q("open"),default);
+    Check(during.Any(x=>x.Title=="An Updainium request is running"),"timed out worker retains operation lease");
+    during.First(x=>x.Title=="Open Updainium").Action(new ActionContext());
+    Check(blocked.Calls==2,"no overlapping CLI call while worker unwinds");
+    await Reject(()=>timeoutPlugin.Save(new(gui,"")),typeof(InvalidOperationException));
+    blocked.Release.TrySetResult(true);
+    await Until(()=>timed.Any(e=>e.Results.Any(x=>x.Title=="Open Updainium")&&!e.Results.Any(x=>x.Title=="An Updainium request is running")));
+    var recovered=await timeoutPlugin.QueryAsync(Q("list"),default);
+    Check(!recovered.Any(x=>x.Title=="VLC"),"late result cannot populate cache");
+    recovered.First(x=>x.Title=="Load applications").Action(new ActionContext());
+    await Until(()=>timed.Any(e=>e.Results.Any(x=>x.Title=="VLC")));
+    Check(blocked.Calls==4,"fresh request works after timeout");
+
+    var legacyClient=new FakeClient{Legacy=true};
+    using var legacyPlugin=new Main(legacyClient);
+    await legacyPlugin.InitAsync(new PluginInitContext(metadata,api));
+    var legacyEvents=new System.Collections.Concurrent.ConcurrentQueue<ResultUpdatedEventArgs>();
+    legacyPlugin.ResultsUpdated+=(_,e)=>legacyEvents.Enqueue(e);
+    var add=await legacyPlugin.QueryAsync(Q("add owner/repo"),default);
+    add.First(x=>x.Title.StartsWith("Add https://")).Action(new ActionContext());
+    await Until(()=>legacyEvents.Any(e=>e.Results.Any(r=>r.Title=="Request handed to Updainium")));
+    Check(legacyClient.LastLegacy==Command.AddLink("owner/repo")&&legacyClient.Calls==0,"legacy fallback only uses canonical deep link");
+    var unsupported=await legacyPlugin.QueryAsync(Q("update"),default);
+    unsupported.First(x=>x.Title=="Check all updates").Action(new ActionContext());
+    await Until(()=>legacyEvents.Any(e=>e.Results.Any(r=>r.Title=="Updainium request failed")));
+    Check(legacyClient.Calls==0,"unsupported legacy command never reaches CLI");
+
+    File.WriteAllText(Path.Combine(dir,"updainium-integration.json"),"{broken");
+    var badClient=new FakeClient();
+    using var badPlugin=new Main(badClient);
+    await badPlugin.InitAsync(new PluginInitContext(metadata,api));
+    var bad=await badPlugin.QueryAsync(Q("open"),default);
+    Check(bad.Any(x=>x.Title=="Settings unavailable")&&!bad.Any(x=>x.Title=="Open Updainium")&&badClient.Calls==0,"corrupt settings fail closed");
+    await badPlugin.Save(new());
+    Check((await badPlugin.QueryAsync(Q("open"),default)).Any(x=>x.Title=="Open Updainium"),"explicit settings repair restores commands");
     Console.WriteLine("Host, process and command feedback regression checks passed.");
 }
 finally{Directory.Delete(dir,true);}
@@ -105,20 +198,29 @@ public class FakeFlow:DispatchProxy
 internal sealed class FakeClient:IIntegrationClient
 {
     public int Calls;
+    public bool IgnoreCancellation;
+    public bool Legacy;
+    public string? LastLegacy;
     public string[]? LastArgs;
     public TaskCompletionSource<bool> Entered=new(TaskCreationOptions.RunContinuationsAsynchronously);
     public TaskCompletionSource<bool> Release=new(TaskCreationOptions.RunContinuationsAsynchronously);
-    public Connection Discover(IntegrationSettings settings)=>new("gui","cli",false);
-    public Task OpenLegacy(Connection connection,string link,CancellationToken token)=>Task.CompletedTask;
+    public Connection Discover(IntegrationSettings settings)=>new("gui",Legacy?null:"cli",false);
+    public Task OpenLegacy(Connection connection,string link,CancellationToken token)
+    {
+        if(!Legacy)throw new InvalidOperationException("Unexpected legacy call in CLI fixture.");
+        token.ThrowIfCancellationRequested();LastLegacy=link;return Task.CompletedTask;
+    }
     public async Task<string> Invoke(Connection connection,IReadOnlyList<string> args,bool interactive,CancellationToken token)
     {
         Interlocked.Increment(ref Calls);LastArgs=args.ToArray();
-        if(args[0]=="capabilities")return """{"apiVersion":1,"appVersion":"1.6.3","scheme":"updainium","readOnly":["list","updates","status"],"interactive":["review","open","add"],"directExecutable":true}""";
-        if(args[0]=="list")
+        if(!interactive&&args.SequenceEqual(new[]{"capabilities","--json"}))return """{"apiVersion":1,"appVersion":"1.6.3","scheme":"updainium","readOnly":["list","updates","status"],"interactive":["review","open","add"],"directExecutable":true}""";
+        if(!interactive&&args.SequenceEqual(new[]{"list","--json"}))
         {
-            Entered.TrySetResult(true);await Release.Task.WaitAsync(token);
+            Entered.TrySetResult(true);if(IgnoreCancellation)await Release.Task;else await Release.Task.WaitAsync(token);
             return """{"apiVersion":1,"state":"ready","total":1,"unknown":0,"updateCount":1,"apps":[{"id":"vlc","name":"VLC","installedVersion":"1","latestVersion":"2","updateState":"update-available","portable":true,"stale":false,"lastCheckedAt":null}]}""";
         }
-        return "";
+        if(args.SequenceEqual(new[]{"review","--id","vlc"})&&interactive)return "";
+        if(args.SequenceEqual(new[]{"open"})&&interactive)return "";
+        throw new InvalidOperationException("Unexpected fixture arguments: "+string.Join(" ",args));
     }
 }
