@@ -275,7 +275,7 @@ public sealed class Main : IAsyncPlugin,ISettingProvider,IResultUpdated,IDisposa
     private void Log(string message,Exception ex)
     {
         if(Volatile.Read(ref disposed)!=0)return;
-        try{context.API.LogWarn(nameof(Main),message+": "+ex.GetType().Name);}catch(Exception){ /* Host logging is unavailable during shutdown. */ }
+        try{context.API.LogWarn(nameof(Main),message+": "+ex.GetType().Name);}catch(Exception loggingError){System.Diagnostics.Trace.TraceWarning(message+": "+ex.GetType().Name+" (host log: "+loggingError.GetType().Name+")");}
     }
     private void ClearCache(){Volatile.Write(ref listCache,null);Volatile.Write(ref updatesCache,null);}
     private async Task<Capabilities> Probe(Connection connection,CancellationToken ct)=>
