@@ -1,0 +1,55 @@
+name: Build and test
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: updainium-plugin-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  validate:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 9.0.x
+      - name: Core tests
+        run: dotnet run --project tests/Core.Tests/Core.Tests.csproj -c Release
+      - name: Publish plugin
+        run: dotnet publish src/Plugin/Flow.Launcher.Plugin.Updainium.csproj -c Release -o package
+      - name: Validate and package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $manifest = Get-Content package/plugin.json -Raw | ConvertFrom-Json
+          [xml]$project = Get-Content src/Plugin/Flow.Launcher.Plugin.Updainium.csproj -Raw
+          [xml]$core = Get-Content src/Core/Core.csproj -Raw
+          if ($manifest.Version -cne $project.Project.PropertyGroup.Version -or $manifest.Version -cne $core.Project.PropertyGroup.Version) { throw 'Version mismatch' }
+          foreach ($item in @('plugin.json',$manifest.ExecuteFileName,$manifest.IcoPath,'Updainium.Integration.Core.dll')) {
+            if (-not (Test-Path -LiteralPath (Join-Path package $item) -PathType Leaf)) { throw "Missing $item" }
+          }
+          if (Test-Path package/Flow.Launcher.Plugin.dll) { throw 'Host API must not be bundled' }
+          New-Item -ItemType Directory -Force output | Out-Null
+          $zip = 'output/Flow.Launcher.Plugin.Updainium.zip'
+          Compress-Archive -Path 'package/*' -DestinationPath $zip -Force
+          $archive = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $zip).Path)
+          try {
+            foreach ($item in @('plugin.json',$manifest.ExecuteFileName,$manifest.IcoPath,'Updainium.Integration.Core.dll')) {
+              if (-not $archive.GetEntry($item)) { throw "Missing archive entry $item" }
+            }
+          } finally { $archive.Dispose() }
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $(Split-Path -Leaf $zip)" | Set-Content output/SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Updainium-plugin
+          path: output/
+          if-no-files-found: error

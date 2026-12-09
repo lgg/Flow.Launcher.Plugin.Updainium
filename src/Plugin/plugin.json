@@ -1,0 +1,13 @@
+{
+  "ID": "f5f8c3d1-1b9a-4a46-851c-28cd6e57a32d",
+  "ActionKeyword": "upd",
+  "Name": "Updainium",
+  "Description": "Open and manage desktop app sources through Updainium.",
+  "Author": "lgg",
+  "Version": "0.1.0",
+  "Language": "csharp",
+  "Website": "https://github.com/lgg/Flow.Launcher.Plugin.Updainium",
+  "IcoPath": "Images/icon.png",
+  "ExecuteFileName": "Flow.Launcher.Plugin.Updainium.dll",
+  "MinimumAppVersion": "2.1.0"
+}
