@@ -169,6 +169,9 @@ try
     await Until(()=>Volatile.Read(ref flow.Reviews)>0);
     Check(!changes.Any(x=>ReferenceEquals(x.Query,switched)&&x.Results.Any(r=>r.Title=="VLC"||r.Title=="Catalog loaded")),"no stale query overwrite");
     Check(changes.Any(x=>ReferenceEquals(x.Query,switched)&&!x.Results.Any(r=>r.Title=="An Updainium request is running")),"busy status cleared");
+    Check(flow.ReviewAction!=null,"review notification has actionable callback");
+    flow.ReviewAction!();
+    Check(flow.Shown==1&&flow.LastQuery=="upd list","review notification restores launcher and original query");
     var cached=await plugin.QueryAsync(Q("list VLC"),default);
     Check(cached.Any(x=>x.Title=="VLC")&&client.Calls==2,"returning query uses cached catalog and duplicate action coalesced");
     var app=cached.First(x=>x.Title=="VLC");
@@ -278,13 +281,18 @@ public class FakeFlow:DispatchProxy
     public int Reviews;
     public int SettingsOpened;
     public int UnexpectedCalls;
+    public int Shown;
+    public Action? ReviewAction;
+    public string? LastQuery;
     protected override object? Invoke(MethodInfo? targetMethod,object?[]? args)
     {
         switch(targetMethod?.Name)
         {
-            case "ShowMsgWithButton":Interlocked.Increment(ref Reviews);return null;
+            case "ShowMsgWithButton":ReviewAction=(Action)args![2]!;Interlocked.Increment(ref Reviews);return null;
             case "OpenSettingDialog":Interlocked.Increment(ref SettingsOpened);return null;
-            case "ShowMsg":case "LogWarn":case "ChangeQuery":return null;
+            case "ShowMainWindow":Interlocked.Increment(ref Shown);return null;
+            case "ChangeQuery":LastQuery=(string)args![0]!;return null;
+            case "ShowMsg":case "LogWarn":return null;
             default:Interlocked.Increment(ref UnexpectedCalls);throw new InvalidOperationException("Unexpected Flow API: "+targetMethod?.Name);
         }
     }
