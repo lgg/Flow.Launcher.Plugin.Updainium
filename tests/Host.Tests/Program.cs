@@ -45,7 +45,7 @@ try
     var gui=Path.Combine(install,"updainium.exe");
     var cli=Path.Combine(install,"updainium-cli.exe");
     File.WriteAllBytes(gui,Array.Empty<byte>());File.WriteAllBytes(cli,Array.Empty<byte>());
-    File.WriteAllText(Path.Combine(install,"updainium.portable"),"""{"repositoryUrl":"https://github.com/lgg/Updainium"}""");
+    File.WriteAllText(Path.Combine(install,"updainium.portable"),"""{"schema":1,"sourceUrl":"https://github.com/lgg/Updainium"}""");
     var real=new IntegrationClient();
     var connection=real.Discover(new(cli));
     Check(connection.Gui==gui&&connection.Cli==cli&&connection.Portable,"adjacent portable companion discovery");
@@ -94,6 +94,12 @@ try
         try{await action();}catch(Exception e) when(type.IsInstanceOfType(e)){return;}
         throw new Exception("Expected "+type.Name);
     }
+    var markerPath=Path.Combine(install,"updainium.portable");
+    var markerJson=File.ReadAllText(markerPath);
+    File.WriteAllText(markerPath,"1");
+    await Reject(()=>Task.Run(()=>real.Discover(new(cli))),typeof(FormatException));
+    File.WriteAllText(markerPath,markerJson);
+    connection=real.Discover(new(cli));
     await Reject(()=>Task.Run(()=>real.Discover(new(otherCli))),typeof(InvalidOperationException));
     await Reject(()=>Task.Run(()=>real.Discover(new(Path.Combine(install,"missing","updainium-cli.exe")))),typeof(InvalidOperationException));
     await Reject(()=>IntegrationClient.RunProcess(Start("fail"),TimeSpan.FromSeconds(5),default),typeof(InvalidOperationException));
@@ -262,6 +268,7 @@ try
     protocol.Single(x=>x.Title=="Register or repair protocol").Action(new ActionContext());
     await Until(()=>nativeEvents.Any(e=>e.Results.Any(r=>r.Title=="Updainium request failed")));
     Check(nativeClient.Registrations==1,"conflicting handler never overwritten");
+    Check(flow.UnexpectedCalls==0,"no unexpected Flow API calls were hidden by error handling");
     Console.WriteLine("Host, process and command feedback regression checks passed.");
 }
 finally{Directory.Delete(dir,true);}
@@ -270,6 +277,7 @@ public class FakeFlow:DispatchProxy
 {
     public int Reviews;
     public int SettingsOpened;
+    public int UnexpectedCalls;
     protected override object? Invoke(MethodInfo? targetMethod,object?[]? args)
     {
         switch(targetMethod?.Name)
@@ -277,7 +285,7 @@ public class FakeFlow:DispatchProxy
             case "ShowMsgWithButton":Interlocked.Increment(ref Reviews);return null;
             case "OpenSettingDialog":Interlocked.Increment(ref SettingsOpened);return null;
             case "ShowMsg":case "LogWarn":case "ChangeQuery":return null;
-            default:throw new InvalidOperationException("Unexpected Flow API: "+targetMethod?.Name);
+            default:Interlocked.Increment(ref UnexpectedCalls);throw new InvalidOperationException("Unexpected Flow API: "+targetMethod?.Name);
         }
     }
 }
