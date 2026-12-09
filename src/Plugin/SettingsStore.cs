@@ -11,8 +11,8 @@ internal sealed class SettingsStore(string directory)
     {
         var path=File.Exists(PathName)?PathName:LegacyPath;
         if(!File.Exists(path))return new();
-        if(new FileInfo(path).Length>32768)throw new FormatException("Plugin settings file is too large.");
-        using var stream=File.OpenRead(path);
+        using var stream=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read);
+        if(stream.Length>32768)throw new FormatException("Plugin settings file is too large.");
         var settings=JsonSerializer.Deserialize<IntegrationSettings>(stream)??throw new FormatException("Invalid plugin settings.");
         return new(settings.GuiPath??"",settings.CliPath??"");
     }
