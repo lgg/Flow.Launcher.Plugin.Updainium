@@ -4,11 +4,11 @@
     <UseWPF>true</UseWPF>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
-    <Version>0.3.0</Version>
+    <Version>0.4.0</Version>
     <AssemblyName>Flow.Launcher.Plugin.Updainium</AssemblyName>
   </PropertyGroup>
   <ItemGroup>
-    <PackageReference Include="Flow.Launcher.Plugin" Version="5.2.0" PrivateAssets="all" ExcludeAssets="runtime" />
+    <PackageReference Include="Flow.Launcher.Plugin" Version="5.3.2" PrivateAssets="all" ExcludeAssets="runtime" />
     <ProjectReference Include="../Core/Core.csproj" />
     <None Update="plugin.json" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest"/>
     <None Update="Images/**/*" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest"/>

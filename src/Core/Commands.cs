@@ -44,12 +44,18 @@ public sealed record Capabilities(string AppVersion,IReadOnlySet<string> ReadOnl
 }
 public static class Contract
 {
+    public const string MinimumAppVersion="1.7.0";
     private static JsonDocument Read(string json)
     {
         JsonDocument doc;
         try{doc=JsonDocument.Parse(json);}catch(JsonException){throw new FormatException("Invalid CLI JSON.");}
-        if(doc.RootElement.ValueKind==JsonValueKind.Object&&doc.RootElement.TryGetProperty("apiVersion",out var version)&&version.ValueKind==JsonValueKind.Number&&version.TryGetInt32(out int n)&&n==1)return doc;
-        doc.Dispose();throw new FormatException("Unsupported external interface version.");
+        if(doc.RootElement.ValueKind==JsonValueKind.Object&&UniqueProperties(doc.RootElement)&&doc.RootElement.TryGetProperty("apiVersion",out var version)&&version.ValueKind==JsonValueKind.Number&&version.TryGetInt32(out int n)&&n==1)return doc;
+        doc.Dispose();throw new FormatException("Unsupported or ambiguous external interface payload.");
+    }
+    private static bool UniqueProperties(JsonElement row)
+    {
+        var names=new HashSet<string>(StringComparer.Ordinal);
+        return row.EnumerateObject().All(x=>names.Add(x.Name));
     }
     private static string? Text(JsonElement row,string key,int max)
     {
@@ -77,7 +83,17 @@ public static class Contract
             !interactive.IsSupersetOf(new[]{"open","library","add","search","refresh","review","launch","remove","settings"})||
             !confirmation.IsSupersetOf(new[]{"launch","remove"})||!confirmation.IsSubsetOf(interactive))
             throw new FormatException("CLI does not provide the required current API v1 capabilities.");
-        return new(Text(r,"appVersion",128)??throw new FormatException("Missing CLI version."),read,interactive,confirmation);
+        var version=Text(r,"appVersion",128)??throw new FormatException("Missing CLI version.");
+        if(!Version.TryParse(version,out var parsed)||parsed.Build<0||parsed.Revision!=-1||parsed<Version.Parse(MinimumAppVersion))
+            throw new FormatException("Updainium "+MinimumAppVersion+" or newer stable build with API v1 is required.");
+        if(!Bool(r,"protocolRegistration"))throw new FormatException("Windows CLI protocol support is missing.");
+        return new(version,read,interactive,confirmation);
+    }
+    public static string ReadProtocolStatus(string json)
+    {
+        using var doc=Read(json);
+        var state=Text(doc.RootElement,"state",32);
+        return state is "registered" or "missing" or "repairable" or "conflict"?state:throw new FormatException("Invalid Windows protocol status.");
     }
     public static Catalog ReadCatalog(string json,string verb)
     {
@@ -90,7 +106,7 @@ public static class Contract
         var rows=new List<AppRow>();var ids=new HashSet<string>(StringComparer.Ordinal);
         foreach(var row in apps.EnumerateArray())
         {
-            if(row.ValueKind!=JsonValueKind.Object)throw new FormatException("Invalid application record.");
+            if(row.ValueKind!=JsonValueKind.Object||!UniqueProperties(row))throw new FormatException("Invalid or ambiguous application record.");
             var id=Text(row,"id",128);var name=Text(row,"name",1024);var update=Text(row,"updateState",32);
             if(!Command.ValidId(id)||name==null||!ids.Add(id!)||update is not ("unknown" or "not-installed" or "up-to-date" or "update-available"))throw new FormatException("Invalid or duplicate app.");
             if(!row.TryGetProperty("installedVersion",out _)||!row.TryGetProperty("latestVersion",out _)||!row.TryGetProperty("lastCheckedAt",out _))throw new FormatException("Missing catalog fields.");
@@ -108,6 +124,7 @@ public static class Contract
             }
             var stale=Bool(row,"stale");
             if(stale&&update!="unknown")throw new FormatException("Stale records must have unknown update state.");
+            if(!stale&&checkedAt==null)throw new FormatException("Fresh records require a release check timestamp.");
             rows.Add(new(id!,name,installed,latest,update,Bool(row,"portable"),stale,source,checkedAt));
             if(rows.Count>10000)throw new FormatException("Catalog too large.");
         }
