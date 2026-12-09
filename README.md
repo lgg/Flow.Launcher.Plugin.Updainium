@@ -3,7 +3,7 @@
   <h1>Updainium for Flow Launcher</h1>
   <p><strong>Your apps. Your sources. One shortcut.</strong></p>
   <p>Manage desktop application sources through <a href="https://github.com/lgg/Updainium">Updainium</a>, directly from <a href="https://github.com/Flow-Launcher/Flow.Launcher">Flow Launcher</a>.</p>
-  <p><a href="https://github.com/lgg/Flow.Launcher.Plugin.Updainium/actions/workflows/build.yml"><img src="https://github.com/lgg/Flow.Launcher.Plugin.Updainium/actions/workflows/build.yml/badge.svg" alt="Build and tests"></a> <img src="https://img.shields.io/badge/Flow%20Launcher-2.1.0%2B-2563eb" alt="Flow Launcher 2.1.0+"> <img src="https://img.shields.io/badge/platform-Windows%2010%2F11-0078d4" alt="Windows 10 and 11"></p>
+  <p><a href="https://github.com/lgg/Flow.Launcher.Plugin.Updainium/releases/latest"><img src="https://img.shields.io/github/v/release/lgg/Flow.Launcher.Plugin.Updainium?label=release" alt="Latest release"></a> <a href="https://github.com/lgg/Flow.Launcher.Plugin.Updainium/actions/workflows/build.yml"><img src="https://github.com/lgg/Flow.Launcher.Plugin.Updainium/actions/workflows/build.yml/badge.svg" alt="Build and tests"></a> <img src="https://img.shields.io/badge/Flow%20Launcher-2.1.4%2B-2563eb" alt="Flow Launcher 2.1.4+"> <img src="https://img.shields.io/badge/platform-Windows%2010%2F11-0078d4" alt="Windows 10 and 11"></p>
   <p><a href="#features">Features</a> · <a href="#installation">Installation</a> · <a href="#commands">Commands</a> · <a href="#compatibility">Compatibility</a> · <a href="#development">Development</a></p>
 </div>
 
@@ -20,9 +20,9 @@
 
 ## Installation
 
-Requires Windows 10/11, Flow Launcher 2.1.0+ and [Updainium](https://github.com/lgg/Updainium). Install the current fork build containing `updainium-cli.exe` next to `updainium.exe`, with the complete Windows API v1 contract.
+Requires Windows 10/11, Flow Launcher 2.1.4+ and [Updainium](https://github.com/lgg/Updainium). Install Updainium **1.7.0 or newer stable build with the complete Windows API v1 contract**, containing `updainium-cli.exe` next to `updainium.exe`. The current integration is verified against the fork's `master`.
 
-Download the tested ZIP from the latest successful [Actions build](https://github.com/lgg/Flow.Launcher.Plugin.Updainium/actions/workflows/build.yml) artifact, extract the outer Actions archive, and use `pm install <local plugin ZIP path>` in Flow Launcher. Restart Flow Launcher if prompted. [Releases](https://github.com/lgg/Flow.Launcher.Plugin.Updainium/releases) are available when published.
+Download `Flow.Launcher.Plugin.Updainium.zip` from [the latest release](https://github.com/lgg/Flow.Launcher.Plugin.Updainium/releases/latest) and install it with `pm install <local plugin ZIP path>` in Flow Launcher. Restart Flow Launcher if prompted. A successful version bump on master publishes the exact tested ZIP and SHA-256 checksum.
 
 In Flow Launcher Settings → Plugins → Updainium, leave the single CLI path field empty for automatic discovery of a verified registered installation. For a portable or unregistered copy, select its `updainium-cli.exe`. The adjacent GUI is required; keep the entire distribution together. Run `upd status` to verify.
 
@@ -42,15 +42,17 @@ In Flow Launcher Settings → Plugins → Updainium, leave the single CLI path f
 | `upd update <filter>` | Pick an app to refresh |
 | `upd launch [filter]` / `upd remove [filter]` | Pick an app; confirmation in Updainium |
 | `upd library` / `upd appsettings` | Native library or settings |
-| `upd status` / `upd settings` | Integration status / plugin settings instructions |
+| `upd appsearch [query]` | Open native Updainium search |
+| `upd protocol` | Inspect URL protocol registration; explicitly register/repair if desired |
+| `upd status` / `upd settings` | Integration status / open Flow settings |
 
-Typing never starts CLI commands. A timed-out process is not considered stopped until its outstanding call has returned; the launcher stays responsive and prevents overlapping requests. Select a result to dispatch an action or load data. One catalog snapshot is shared between list, review and other filtered commands for 60 seconds; explicit Reload reads fresh data. Selected application IDs are revalidated against the current catalog before dispatch. Switching commands never forces Flow back to an old query. Interactive commands and errors invalidate cached results. Updainium remains responsible for confirming installation and catalog changes.
+Typing never starts CLI commands. A timed-out process is not considered stopped until its outstanding call has returned; the launcher stays responsive and prevents overlapping requests. Select a result to dispatch an action or load data. One catalog snapshot is shared between list, review and other filtered commands for 60 seconds; explicit Reload reads fresh data. Selected application IDs and the executable snapshot are revalidated before dispatch. Ctrl+R invalidates the catalog; explicit Reload reads fresh data. The optional protocol registration action never runs automatically. Switching commands never forces Flow back to an old query. Interactive commands and errors invalidate cached results. Updainium remains responsible for confirming installation and catalog changes.
 
 ## Compatibility
 
-The plugin implements the actual [external integration API v1](https://github.com/lgg/Updainium/blob/a4605cf35abe69c0e2f2edfd6231a22ff7f35ef1/docs/external-integration.md), using capabilities, state, updateState, stale, counts and stable catalog IDs. See [integration details](docs/integration.md).
+The plugin implements the actual [external integration API v1](https://github.com/lgg/Updainium/blob/2138c52cef3759fae8209bef1c6dbacc210b5970/docs/external-integration.md), using capabilities, state, updateState, stale, counts and stable catalog IDs. See [integration details](docs/integration.md).
 
-All commands require the complete current CLI contract; no direct GUI invocation or alternate command transport is implemented. Installed and portable Updainium copies currently share a single-instance identity: close another copy before issuing interactive commands to the selected installation. No private catalog files or credentials are read.
+All commands require the complete current CLI contract; no direct GUI invocation or alternate command transport is implemented. Portable packages must have the current schema-1 repository marker. The plugin uses the current Flow Launcher SDK 5.3.2 and targets the host's .NET 9 framework. Installed and portable Updainium copies currently share a single-instance identity: close another copy before issuing interactive commands to the selected installation. No private catalog files or credentials are read.
 
 ## Development
 
@@ -62,7 +64,7 @@ dotnet run --project tests/Host.Tests/Host.Tests.csproj -c Release
 dotnet publish src/Plugin/Flow.Launcher.Plugin.Updainium.csproj -c Release -o package
 ```
 
-Package the contents of `package/`, not the enclosing directory. The host API assembly must not be included. CI validates the manifest, runs core/host/process regression tests and produces the tested ZIP plus SHA-256. See [manual Windows verification](docs/testing.md).
+Package the contents of `package/`, not the enclosing directory. The host API assembly must not be included. CI validates the manifest, runs core/host/process regression tests and produces the tested ZIP plus SHA-256. A master version bump publishes verified draft assets only after all checks pass. See [manual Windows verification](docs/testing.md).
 
 ## Credits
 
