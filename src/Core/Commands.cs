@@ -44,6 +44,7 @@ public sealed record Capabilities(string AppVersion,IReadOnlySet<string> ReadOnl
 }
 public static class Contract
 {
+    public const string MinimumAppVersion="1.7.0";
     private static JsonDocument Read(string json)
     {
         JsonDocument doc;
@@ -77,7 +78,17 @@ public static class Contract
             !interactive.IsSupersetOf(new[]{"open","library","add","search","refresh","review","launch","remove","settings"})||
             !confirmation.IsSupersetOf(new[]{"launch","remove"})||!confirmation.IsSubsetOf(interactive))
             throw new FormatException("CLI does not provide the required current API v1 capabilities.");
-        return new(Text(r,"appVersion",128)??throw new FormatException("Missing CLI version."),read,interactive,confirmation);
+        var version=Text(r,"appVersion",128)??throw new FormatException("Missing CLI version.");
+        if(!Version.TryParse(version,out var parsed)||parsed.Build<0||parsed.Revision!=-1||parsed<Version.Parse(MinimumAppVersion))
+            throw new FormatException("Updainium "+MinimumAppVersion+" or newer stable build with API v1 is required.");
+        if(!Bool(r,"protocolRegistration"))throw new FormatException("Windows CLI protocol support is missing.");
+        return new(version,read,interactive,confirmation);
+    }
+    public static string ReadProtocolStatus(string json)
+    {
+        using var doc=Read(json);
+        var state=Text(doc.RootElement,"state",32);
+        return state is "registered" or "missing" or "repairable" or "conflict"?state:throw new FormatException("Invalid Windows protocol status.");
     }
     public static Catalog ReadCatalog(string json,string verb)
     {
