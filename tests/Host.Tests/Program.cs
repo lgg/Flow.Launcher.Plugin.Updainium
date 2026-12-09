@@ -109,6 +109,8 @@ try
         File.Copy(file,destination,true);
     }
     File.Copy(Path.Combine(AppContext.BaseDirectory,"Updainium.Host.Tests.exe"),cli,true);
+    await Reject(()=>real.Invoke(connection,["capabilities","--json"],false,default),typeof(InvalidOperationException));
+    connection=real.Discover(new(cli));
     var oldConfig=Environment.GetEnvironmentVariable("UPDAINIUM_CONFIG_DIR");
     var oldGui=Environment.GetEnvironmentVariable("UPDAINIUM_GUI");
     try
@@ -130,7 +132,7 @@ try
 
     var api=DispatchProxy.Create<IPublicAPI,FakeFlow>();
     var flow=(FakeFlow)(object)api;
-    var metadata=new PluginMetadata{ID="f5f8c3d1-1b9a-4a46-851c-28cd6e57a32d",Name="Updainium",Version="0.3.0"};
+    var metadata=new PluginMetadata{ID="f5f8c3d1-1b9a-4a46-851c-28cd6e57a32d",Name="Updainium",Version="0.4.0"};
     typeof(PluginMetadata).GetProperty(nameof(PluginMetadata.PluginSettingsDirectoryPath))!.SetValue(metadata,dir);
     var client=new FakeClient();
     using var plugin=new Main(client);
@@ -235,6 +237,31 @@ try
     Check(bad.Any(x=>x.Title=="Settings unavailable")&&!bad.Any(x=>x.Title=="Open Updainium")&&badClient.Calls==0,"corrupt settings fail closed");
     await badPlugin.Save(new());
     Check((await badPlugin.QueryAsync(Q("open"),default)).Any(x=>x.Title=="Open Updainium"),"explicit settings repair restores commands");
+    var settingRows=await badPlugin.QueryAsync(Q("settings"),default);
+    settingRows.Single(x=>x.Title=="Plugin settings").Action(new ActionContext());
+    Check(flow.SettingsOpened==1,"settings command opens the host settings window");
+    var nativeClient=new FakeClient();
+    using var nativePlugin=new Main(nativeClient);
+    await nativePlugin.InitAsync(new PluginInitContext(metadata,api));
+    var nativeEvents=new System.Collections.Concurrent.ConcurrentQueue<ResultUpdatedEventArgs>();
+    nativePlugin.ResultsUpdated+=(_,e)=>nativeEvents.Enqueue(e);
+    var search=await nativePlugin.QueryAsync(Q("appsearch тест"),default);
+    search.Single(x=>x.Title=="Search in Updainium").Action(new ActionContext());
+    await Until(()=>nativeEvents.Any(e=>e.Results.Any(r=>r.Title=="Request handed to Updainium")));
+    Check(nativeClient.LastArgs!.SequenceEqual(new[]{"search","тест"}),"native search uses CLI");
+    var protocol=await nativePlugin.QueryAsync(Q("protocol"),default);
+    protocol.Single(x=>x.Title=="Check protocol registration").Action(new ActionContext());
+    await Until(()=>nativeEvents.Any(e=>e.Results.Any(r=>r.Title=="Protocol: missing")));
+    Check(nativeClient.Registrations==0,"read-only protocol status does not register");
+    protocol=await nativePlugin.QueryAsync(Q("protocol"),default);
+    protocol.Single(x=>x.Title=="Register or repair protocol").Action(new ActionContext());
+    await Until(()=>nativeEvents.Any(e=>e.Results.Any(r=>r.Title=="Protocol: registered")));
+    Check(nativeClient.Registrations==1,"explicit protocol registration");
+    nativeClient.ProtocolState="conflict";
+    protocol=await nativePlugin.QueryAsync(Q("protocol"),default);
+    protocol.Single(x=>x.Title=="Register or repair protocol").Action(new ActionContext());
+    await Until(()=>nativeEvents.Any(e=>e.Results.Any(r=>r.Title=="Updainium request failed")));
+    Check(nativeClient.Registrations==1,"conflicting handler never overwritten");
     Console.WriteLine("Host, process and command feedback regression checks passed.");
 }
 finally{Directory.Delete(dir,true);}
@@ -242,11 +269,13 @@ finally{Directory.Delete(dir,true);}
 public class FakeFlow:DispatchProxy
 {
     public int Reviews;
+    public int SettingsOpened;
     protected override object? Invoke(MethodInfo? targetMethod,object?[]? args)
     {
         switch(targetMethod?.Name)
         {
             case "ShowMsgWithButton":Interlocked.Increment(ref Reviews);return null;
+            case "OpenSettingDialog":Interlocked.Increment(ref SettingsOpened);return null;
             case "ShowMsg":case "LogWarn":case "ChangeQuery":return null;
             default:throw new InvalidOperationException("Unexpected Flow API: "+targetMethod?.Name);
         }
@@ -258,10 +287,12 @@ internal sealed class FakeClient:IIntegrationClient
     public bool IgnoreCancellation;
     public bool Missing;
     public bool Removed;
+    public int Registrations;
+    public string ProtocolState="missing";
     public string[]? LastArgs;
     public TaskCompletionSource<bool> Entered=new(TaskCreationOptions.RunContinuationsAsynchronously);
     public TaskCompletionSource<bool> Release=new(TaskCreationOptions.RunContinuationsAsynchronously);
-    public Connection Discover(IntegrationSettings settings)=>Missing?throw new InvalidOperationException("CLI not found"):new("gui","cli",false);
+    public Connection Discover(IntegrationSettings settings)=>Missing?throw new InvalidOperationException("CLI not found"):new("gui","cli",default,default,null);
     public async Task<string> Invoke(Connection connection,IReadOnlyList<string> args,bool interactive,CancellationToken token)
     {
         Interlocked.Increment(ref Calls);LastArgs=args.ToArray();
@@ -274,6 +305,9 @@ internal sealed class FakeClient:IIntegrationClient
         }
         if(args.SequenceEqual(new[]{"review","--id","vlc"})&&interactive)return "";
         if(args.SequenceEqual(new[]{"open"})&&interactive)return "";
+        if(args.SequenceEqual(new[]{"search","тест"})&&interactive)return "";
+        if(!interactive&&args.SequenceEqual(new[]{"protocol-status","--json"}))return System.Text.Json.JsonSerializer.Serialize(new{apiVersion=1,state=ProtocolState});
+        if(!interactive&&args.SequenceEqual(new[]{"register-protocol"})){Registrations++;ProtocolState="registered";return """{"apiVersion":1,"state":"registered"}""";}
         if(args.SequenceEqual(new[]{"add","https://github.com/owner/repo"})&&interactive)return "";
         throw new InvalidOperationException("Unexpected fixture arguments: "+string.Join(" ",args));
     }
@@ -281,7 +315,7 @@ internal sealed class FakeClient:IIntegrationClient
 
 internal static class Fixtures
 {
-    public const string Capabilities="""{"apiVersion":1,"appVersion":"1.6.3","scheme":"updainium","readOnly":["list","updates","status"],"interactive":["open","library","add","search","refresh","review","launch","remove","settings"],"directExecutable":true,"portable":true,"requiresConfirmation":["launch","remove"]}""";
+    public const string Capabilities="""{"apiVersion":1,"appVersion":"1.7.0","scheme":"updainium","readOnly":["list","updates","status"],"interactive":["open","library","add","search","refresh","review","launch","remove","settings"],"directExecutable":true,"portable":true,"protocolRegistration":true,"requiresConfirmation":["launch","remove"]}""";
     public const string Catalog="""{"apiVersion":1,"state":"ready","total":1,"unknown":0,"updateCount":1,"apps":[{"id":"vlc","name":"VLC","installedVersion":"1","latestVersion":"2","updateState":"update-available","portable":true,"stale":false,"lastCheckedAt":null}]}""";
     public const string Status="""{"apiVersion":1,"state":"ready","total":1,"unknown":0,"updateCount":1,"apps":[]}""";
 }
