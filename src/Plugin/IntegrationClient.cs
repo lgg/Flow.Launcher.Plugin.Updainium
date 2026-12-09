@@ -7,7 +7,18 @@ using Microsoft.Win32;
 namespace Flow.Launcher.Plugin.Updainium;
 
 internal sealed record IntegrationSettings(string CliPath="");
-internal sealed record Connection(string Gui,string Cli,bool Portable);
+internal readonly record struct FileStamp(long Length,long LastWriteTicks)
+{
+    internal static FileStamp Read(string path)
+    {
+        var file=new FileInfo(path);
+        return new(file.Length,file.LastWriteTimeUtc.Ticks);
+    }
+}
+internal sealed record Connection(string Gui,string Cli,FileStamp GuiStamp,FileStamp CliStamp,FileStamp? MarkerStamp)
+{
+    internal bool Portable=>MarkerStamp.HasValue;
+}
 internal interface IIntegrationClient
 {
     Connection Discover(IntegrationSettings settings);
@@ -48,8 +59,17 @@ internal sealed class IntegrationClient:IIntegrationClient
         else cli=RequireExe(settings.CliPath,"updainium-cli.exe");
         var directory=Path.GetDirectoryName(cli)!;
         var companion=RequireExe(Path.Combine(directory,"updainium.exe"),"updainium.exe");
-        return new(companion,cli,File.Exists(Path.Combine(directory,"updainium.portable")));
+        return Snapshot(companion,cli);
     }
+    private static Connection Snapshot(string gui,string cli)
+    {
+        var marker=Path.Combine(Path.GetDirectoryName(cli)!,"updainium.portable");
+        FileStamp? markerStamp;
+        try{markerStamp=FileStamp.Read(marker);}
+        catch(FileNotFoundException){markerStamp=null;}
+        return new(gui,cli,FileStamp.Read(gui),FileStamp.Read(cli),markerStamp);
+    }
+
     private static void EnsureTarget(Connection connection)
     {
         var processes=Process.GetProcessesByName("updainium");
@@ -72,7 +92,6 @@ internal sealed class IntegrationClient:IIntegrationClient
     public async Task<string> Invoke(Connection connection,IReadOnlyList<string> args,bool interactive,CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
-        if(interactive)EnsureTarget(connection);
         var exe=RequireExe(connection.Cli,"updainium-cli.exe");
         var info=new ProcessStartInfo(exe){UseShellExecute=false,CreateNoWindow=true,RedirectStandardOutput=true,RedirectStandardError=true,
             StandardOutputEncoding=new UTF8Encoding(false,true),StandardErrorEncoding=new UTF8Encoding(false,true),WorkingDirectory=Path.GetDirectoryName(exe)!};
@@ -80,9 +99,11 @@ internal sealed class IntegrationClient:IIntegrationClient
         info.Environment.Remove("UPDAINIUM_GUI");
         if(!string.Equals(RequireExe(connection.Gui,"updainium.exe"),Path.Combine(Path.GetDirectoryName(exe)!,"updainium.exe"),StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("GUI and CLI must belong to the same installation.");
-        if(File.Exists(Path.Combine(Path.GetDirectoryName(exe)!,"updainium.portable"))!=connection.Portable)
-            throw new InvalidOperationException("The selected installation mode changed. Run the command again.");
+        if(Snapshot(connection.Gui,exe)!=connection)
+            throw new InvalidOperationException("Updainium files changed during the operation. Run the command again.");
+        if(interactive)EnsureTarget(connection);
         foreach(var arg in args)info.ArgumentList.Add(arg);
+        token.ThrowIfCancellationRequested();
         return await RunProcess(info,TimeSpan.FromSeconds(10),token).ConfigureAwait(false);
     }
     internal static async Task<string> RunProcess(ProcessStartInfo info,TimeSpan timeout,CancellationToken token)
