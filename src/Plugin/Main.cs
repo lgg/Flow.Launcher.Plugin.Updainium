@@ -54,6 +54,7 @@ public sealed class Main : IAsyncPlugin,ISettingProvider,IResultUpdated,IDisposa
             },lifetimeToken).ConfigureAwait(false);
             Volatile.Write(ref settings,value);ClearCache();Volatile.Write(ref startupError,null);
         }
+        catch(Exception ex){Log("Settings save failed",ex);throw;}
         finally{gate.Exit();RefreshCurrentSettings();}
     }
     private void RefreshCurrentSettings()
@@ -79,7 +80,6 @@ public sealed class Main : IAsyncPlugin,ISettingProvider,IResultUpdated,IDisposa
             return Task.FromResult(new List<Result>());
         }
         var keyword=query.ActionKeyword;
-        if(query.IsReQuery)ClearCache();
         var view=new View(query,token,keyword,Command.Parse(query.Search),Volatile.Read(ref settings));
         Volatile.Write(ref current,view);
         return Task.FromResult(Build(view));
@@ -222,7 +222,7 @@ public sealed class Main : IAsyncPlugin,ISettingProvider,IResultUpdated,IDisposa
         Reply? reply=null;string? error=null;Task<Reply>? task=null;
         try
         {
-            Publish(v,_=>[Info("Working…",title,120)]);
+            Publish(v,_=>[Info("Working…",title,120)],id);
             task=Task.Run(()=>work(token),token);
             reply=await task.WaitAsync(token).ConfigureAwait(false);
             token.ThrowIfCancellationRequested();
@@ -246,7 +246,7 @@ public sealed class Main : IAsyncPlugin,ISettingProvider,IResultUpdated,IDisposa
                 // Cancellation cannot retract a Windows process launch already in progress.
                 // Keep the operation lease until the worker has actually stopped.
                 var pending=Matching(v);
-                if(pending!=null)Publish(pending,_=>[Info("Request timed out",error+" Waiting for the outstanding call to return.",120)]);
+                if(pending!=null)Publish(pending,_=>[Info("Request timed out",error+" Waiting for the outstanding call to return.",120)],id);
                 else Notice("Updainium request timed out",error+" An outstanding call is still running.");
                 try{await task.ConfigureAwait(false);}catch(Exception late){Log("Outstanding request ended",late);}
             }
@@ -266,26 +266,26 @@ public sealed class Main : IAsyncPlugin,ISettingProvider,IResultUpdated,IDisposa
                 if(error!=null)rows.Insert(0,Info("Updainium request failed",error,120));
                 else if(reply!=null)rows.Insert(0,Info(reply.Title,reply.Detail,120));
                 return rows;
-            });
+            },id);
         }
         else
         {
             var latest=Volatile.Read(ref current);
-            if(latest!=null&&IsView(latest))Publish(latest,Build);
-            if(!ReferenceEquals(Volatile.Read(ref settings),v.Config))return;
+            if(latest!=null&&IsView(latest))Publish(latest,Build,id);
+            if(!ReferenceEquals(Volatile.Read(ref settings),v.Config)||Volatile.Read(ref serial)!=id)return;
             if(reply?.Catalog!=null&&error==null)ReviewNotice(reply.Title,reply.Detail,v);
             else Notice(error!=null?"Updainium request failed":reply?.Title??"Updainium",error??reply?.Detail??"Request completed.");
         }
     }
-    private void Publish(View v,Func<View,List<Result>> build)
+    private void Publish(View v,Func<View,List<Result>> build,long? operation=null)
     {
-        if(!IsView(v))return;
+        if(!IsView(v)||(operation.HasValue&&Volatile.Read(ref serial)!=operation.Value))return;
         var fresh=v with {};
         if(!ReferenceEquals(Interlocked.CompareExchange(ref current,fresh,v),v))return;
         try
         {
             var rows=build(fresh);
-            if(IsView(fresh))ResultsUpdated?.Invoke(this,new ResultUpdatedEventArgs{Query=fresh.Query,Token=fresh.Token,Results=rows});
+            if(IsView(fresh)&&(!operation.HasValue||Volatile.Read(ref serial)==operation.Value))ResultsUpdated?.Invoke(this,new ResultUpdatedEventArgs{Query=fresh.Query,Token=fresh.Token,Results=rows});
         }
         catch(Exception ex){Log("Result feedback failed",ex);}
     }
@@ -299,7 +299,10 @@ public sealed class Main : IAsyncPlugin,ISettingProvider,IResultUpdated,IDisposa
         if(Volatile.Read(ref disposed)!=0)return;
         try{context.API.ShowMsgWithButton(title,"Review results",()=>{
             if(Volatile.Read(ref disposed)==0&&ReferenceEquals(Volatile.Read(ref settings),v.Config))
-                context.API.ChangeQuery(v.Keyword+" "+v.Query.Search,false);
+            {
+                context.API.ShowMainWindow();
+                context.API.ChangeQuery(v.Keyword+" "+v.Query.Search,true);
+            }
         },detail);}catch(Exception ex){Log("Review notification failed",ex);Notice(title,detail);}
     }
     private void Log(string message,Exception ex)
