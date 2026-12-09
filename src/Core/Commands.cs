@@ -70,9 +70,14 @@ public static class Contract
     {
         using var doc=Read(json);var r=doc.RootElement;
         if(Text(r,"scheme",64)!="updainium"||!Bool(r,"directExecutable")||!Bool(r,"portable"))throw new FormatException("Not a compatible Updainium CLI.");
+        var read=Verbs(r,"readOnly");
+        var interactive=Verbs(r,"interactive");
         var confirmation=Verbs(r,"requiresConfirmation");
-        if(!confirmation.Contains("launch")||!confirmation.Contains("remove"))throw new FormatException("CLI does not declare required confirmations.");
-        return new(Text(r,"appVersion",128)??throw new FormatException("Missing CLI version."),Verbs(r,"readOnly"),Verbs(r,"interactive"),confirmation);
+        if(!read.IsSupersetOf(new[]{"list","updates","status"})||
+            !interactive.IsSupersetOf(new[]{"open","library","add","search","refresh","review","launch","remove","settings"})||
+            !confirmation.IsSupersetOf(new[]{"launch","remove"})||!confirmation.IsSubsetOf(interactive))
+            throw new FormatException("CLI does not provide the required current API v1 capabilities.");
+        return new(Text(r,"appVersion",128)??throw new FormatException("Missing CLI version."),read,interactive,confirmation);
     }
     public static Catalog ReadCatalog(string json,string verb)
     {
@@ -88,6 +93,7 @@ public static class Contract
             if(row.ValueKind!=JsonValueKind.Object)throw new FormatException("Invalid application record.");
             var id=Text(row,"id",128);var name=Text(row,"name",1024);var update=Text(row,"updateState",32);
             if(!Command.ValidId(id)||name==null||!ids.Add(id!)||update is not ("unknown" or "not-installed" or "up-to-date" or "update-available"))throw new FormatException("Invalid or duplicate app.");
+            if(!row.TryGetProperty("installedVersion",out _)||!row.TryGetProperty("latestVersion",out _)||!row.TryGetProperty("lastCheckedAt",out _))throw new FormatException("Missing catalog fields.");
             var installed=Text(row,"installedVersion",256);var latest=Text(row,"latestVersion",256);
             if((update is "up-to-date" or "update-available")&&(installed==null||latest==null))throw new FormatException("Missing versions.");
             if(update=="not-installed"&&installed!=null)throw new FormatException("Invalid installed state.");
@@ -123,6 +129,6 @@ public static class Contract
         bool portable=words.RemoveAll(x=>x.Equals("portable",StringComparison.OrdinalIgnoreCase))>0;
         bool standard=words.RemoveAll(x=>x.Equals("standard",StringComparison.OrdinalIgnoreCase))>0;
         string filter=string.Join(" ",words);
-        return rows.Where(x=>(!portable||x.Portable)&&(!standard||!x.Portable)&&(x.Name.Contains(filter,StringComparison.OrdinalIgnoreCase)||x.Id.Contains(filter,StringComparison.OrdinalIgnoreCase)||(x.SourceUrl?.Contains(filter,StringComparison.OrdinalIgnoreCase)??false))).OrderBy(x=>x.Name,StringComparer.OrdinalIgnoreCase).ThenBy(x=>x.Id,StringComparer.Ordinal).Take(100);
+        return rows.Where(x=>(!portable||x.Portable)&&(!standard||!x.Portable)&&(x.Name.Contains(filter,StringComparison.OrdinalIgnoreCase)||x.Id.Contains(filter,StringComparison.OrdinalIgnoreCase)||(x.SourceUrl?.Contains(filter,StringComparison.OrdinalIgnoreCase)??false))).OrderBy(x=>x.Name,StringComparer.OrdinalIgnoreCase).ThenBy(x=>x.Id,StringComparer.Ordinal);
     }
 }
