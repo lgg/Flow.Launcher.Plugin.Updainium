@@ -23,6 +23,8 @@ jobs:
           dotnet-version: 9.0.x
       - name: Core tests
         run: dotnet run --project tests/Core.Tests/Core.Tests.csproj -c Release
+      - name: Host and process regression tests
+        run: dotnet run --project tests/Host.Tests/Host.Tests.csproj -c Release
       - name: Publish plugin
         run: dotnet publish src/Plugin/Flow.Launcher.Plugin.Updainium.csproj -c Release -o package
       - name: Validate and package

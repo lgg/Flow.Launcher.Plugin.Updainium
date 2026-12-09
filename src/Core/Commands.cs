@@ -17,12 +17,12 @@ public sealed record Command(string Verb, string Argument)
 
     public static string? SourceUrl(string input)
     {
-        if (input.Length > 2048 || input.Any(char.IsControl)) return null;
+        if (input.Length > 4096 || input.Any(x=>char.IsControl(x)||char.IsWhiteSpace(x)) || input.Contains('\\')) return null;
         if (Regex.IsMatch(input, @"^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$"))
             input = "https://github.com/" + input;
         if (!Uri.TryCreate(input, UriKind.Absolute, out var url) || url.Scheme != "https" ||
             url.Host.Length == 0 || !string.IsNullOrEmpty(url.UserInfo) || !string.IsNullOrEmpty(url.Fragment) ||
-            !string.IsNullOrEmpty(url.Query) || url.AbsolutePath == "/") return null;
+            !string.IsNullOrEmpty(url.Query) || url.AbsolutePath.Split('/',StringSplitOptions.RemoveEmptyEntries).Length < 2 || input.Contains('?') || input.Contains('#') || input.Split('/').Any(s=>Uri.UnescapeDataString(s) is "." or "..") || System.Text.Encoding.UTF8.GetByteCount(url.AbsoluteUri)>4096) return null;
         return url.AbsoluteUri;
     }
 
@@ -33,47 +33,80 @@ public sealed record Command(string Verb, string Argument)
     }
 
     public const string OpenLink = "updainium://action/";
+    public static bool ValidId(string? id)=>id is {Length:>0 and <=128} && id.All(c=>char.IsAsciiLetterOrDigit(c)||c is '-' or '_' or '.');
 }
 
-public sealed record AppRow(string Id, string Name, string? InstalledVersion, string? LatestVersion, bool? UpdateAvailable, bool? Portable);
-
+public sealed record AppRow(string Id,string Name,string? InstalledVersion,string? LatestVersion,string UpdateState,bool Portable,bool Stale)
+{
+    public string EffectiveState=>Stale?"unknown":UpdateState;
+    public string Detail=>EffectiveState switch{"update-available"=>"Update available","up-to-date"=>"Up to date","not-installed"=>"Not installed",_=>Stale?"Stale — refresh in Updainium":"Unknown"};
+}
+public sealed record Catalog(string State,int Total,int Unknown,int UpdateCount,IReadOnlyList<AppRow> Apps);
+public sealed record Capabilities(string AppVersion,IReadOnlySet<string> ReadOnly,IReadOnlySet<string> Interactive)
+{
+    public void Require(string verb,bool read)=>_ = (read?ReadOnly:Interactive).Contains(verb)?true:throw new InvalidOperationException("CLI does not support "+verb+".");
+}
 public static class Contract
 {
-    public static JsonDocument Read(string json)
+    private static JsonDocument Read(string json)
     {
-        var document = JsonDocument.Parse(json);
-        if (document.RootElement.ValueKind == JsonValueKind.Object &&
-            document.RootElement.TryGetProperty("apiVersion", out var version) &&
-            version.ValueKind == JsonValueKind.Number && version.TryGetInt32(out int n) && n == 1) return document;
-        document.Dispose();
-        throw new FormatException("Unsupported external interface version.");
+        JsonDocument doc;
+        try{doc=JsonDocument.Parse(json);}catch(JsonException){throw new FormatException("Invalid CLI JSON.");}
+        if(doc.RootElement.ValueKind==JsonValueKind.Object&&doc.RootElement.TryGetProperty("apiVersion",out var version)&&version.ValueKind==JsonValueKind.Number&&version.TryGetInt32(out int n)&&n==1)return doc;
+        doc.Dispose();throw new FormatException("Unsupported external interface version.");
     }
-
-    public static IReadOnlyList<AppRow> Apps(string json)
+    private static string? Text(JsonElement row,string key,int max)
     {
-        using var doc = Read(json);
-        if (!doc.RootElement.TryGetProperty("apps", out var apps) || apps.ValueKind != JsonValueKind.Array)
-            throw new FormatException("Invalid application list.");
-        var rows = new List<AppRow>();
-        var ids = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var row in apps.EnumerateArray())
+        if(!row.TryGetProperty(key,out var v)||v.ValueKind==JsonValueKind.Null)return null;
+        if(v.ValueKind!=JsonValueKind.String||v.GetString() is not {} s||string.IsNullOrWhiteSpace(s)||s.Length>max||s.Any(char.IsControl))throw new FormatException("Invalid field: "+key);
+        return s;
+    }
+    private static bool Bool(JsonElement row,string key)=>row.TryGetProperty(key,out var v)&&v.ValueKind is JsonValueKind.True or JsonValueKind.False?v.GetBoolean():throw new FormatException("Invalid boolean: "+key);
+    private static int Count(JsonElement row,string key)=>row.TryGetProperty(key,out var v)&&v.ValueKind==JsonValueKind.Number&&v.TryGetInt32(out int n)&&n>=0&&n<=10000?n:throw new FormatException("Invalid count: "+key);
+    private static IReadOnlySet<string> Verbs(JsonElement root,string key)
+    {
+        if(!root.TryGetProperty(key,out var v)||v.ValueKind!=JsonValueKind.Array||v.GetArrayLength()>64)throw new FormatException("Invalid capability list.");
+        var result=new HashSet<string>(StringComparer.Ordinal);
+        foreach(var x in v.EnumerateArray())if(x.ValueKind!=JsonValueKind.String||x.GetString() is not {Length:>0 and <=64} verb||!result.Add(verb))throw new FormatException("Invalid capability.");
+        return result;
+    }
+    public static Capabilities ReadCapabilities(string json)
+    {
+        using var doc=Read(json);var r=doc.RootElement;
+        if(Text(r,"scheme",64)!="updainium"||!Bool(r,"directExecutable"))throw new FormatException("Not a compatible Updainium CLI.");
+        return new(Text(r,"appVersion",128)??throw new FormatException("Missing CLI version."),Verbs(r,"readOnly"),Verbs(r,"interactive"));
+    }
+    public static Catalog ReadCatalog(string json,string verb)
+    {
+        if(verb is not ("list" or "updates" or "status"))throw new ArgumentException("Invalid catalog query.");
+        using var doc=Read(json);var r=doc.RootElement;var state=Text(r,"state",32);
+        if(state is not ("ready" or "partial" or "missing"))throw new FormatException("Catalog unavailable or incompatible.");
+        int total=Count(r,"total"),unknown=Count(r,"unknown"),updates=Count(r,"updateCount");
+        if(unknown+updates>total||(state=="missing"&&total!=0)||(state=="ready"&&unknown!=0))throw new FormatException("Invalid summary.");
+        if(!r.TryGetProperty("apps",out var apps)||apps.ValueKind!=JsonValueKind.Array)throw new FormatException("Invalid application list.");
+        var rows=new List<AppRow>();var ids=new HashSet<string>(StringComparer.Ordinal);
+        foreach(var row in apps.EnumerateArray())
         {
-            if (row.ValueKind != JsonValueKind.Object) throw new FormatException("Invalid application record.");
-            string? id = String(row,"id"), name = String(row,"name");
-            if (string.IsNullOrWhiteSpace(id) || id.Length > 256 || id.StartsWith('-') || id.Any(char.IsControl) ||
-                string.IsNullOrWhiteSpace(name) || !ids.Add(id)) throw new FormatException("Invalid or duplicate application ID.");
-            rows.Add(new(id, name, String(row,"installedVersion"), String(row,"latestVersion"),
-                Bool(row,"updateAvailable"), Bool(row,"portable")));
-            if (rows.Count > 10000) throw new FormatException("Application list is too large.");
+            if(row.ValueKind!=JsonValueKind.Object)throw new FormatException("Invalid application record.");
+            var id=Text(row,"id",128);var name=Text(row,"name",1024);var update=Text(row,"updateState",32);
+            if(!Command.ValidId(id)||name==null||!ids.Add(id!)||update is not ("unknown" or "not-installed" or "up-to-date" or "update-available"))throw new FormatException("Invalid or duplicate app.");
+            var installed=Text(row,"installedVersion",256);var latest=Text(row,"latestVersion",256);
+            if((update is "up-to-date" or "update-available")&&(installed==null||latest==null))throw new FormatException("Missing versions.");
+            if(update=="not-installed"&&installed!=null)throw new FormatException("Invalid installed state.");
+            rows.Add(new(id!,name,installed,latest,update,Bool(row,"portable"),Bool(row,"stale")));
+            if(rows.Count>10000)throw new FormatException("Catalog too large.");
         }
-        return rows;
+        int expected=verb=="list"?total:verb=="updates"?updates:0;
+        if(rows.Count!=expected||(verb=="updates"&&rows.Any(x=>x.EffectiveState!="update-available"))||
+           (verb=="list"&&(rows.Count(x=>x.EffectiveState=="update-available")!=updates||rows.Count(x=>x.EffectiveState=="unknown")!=unknown)))throw new FormatException("Catalog summary and records disagree.");
+        return new(state,total,unknown,updates,rows.AsReadOnly());
     }
-    private static string? String(JsonElement row,string key) =>
-        row.TryGetProperty(key,out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
-    private static bool? Bool(JsonElement row,string key) =>
-        row.TryGetProperty(key,out var v) && v.ValueKind is JsonValueKind.True or JsonValueKind.False ? v.GetBoolean() : null;
-
-    public static IEnumerable<AppRow> Filter(IEnumerable<AppRow> rows,string query) =>
-        rows.Where(x => x.Name.Contains(query,StringComparison.OrdinalIgnoreCase) || x.Id.Contains(query,StringComparison.OrdinalIgnoreCase))
-            .OrderBy(x => x.Name,StringComparer.OrdinalIgnoreCase).Take(100);
+    public static IEnumerable<AppRow> Filter(IEnumerable<AppRow> rows,string query)
+    {
+        var words=query.Split(' ',StringSplitOptions.RemoveEmptyEntries).ToList();
+        bool portable=words.RemoveAll(x=>x.Equals("portable",StringComparison.OrdinalIgnoreCase))>0;
+        bool standard=words.RemoveAll(x=>x.Equals("standard",StringComparison.OrdinalIgnoreCase))>0;
+        string filter=string.Join(" ",words);
+        return rows.Where(x=>(!portable||x.Portable)&&(!standard||!x.Portable)&&(x.Name.Contains(filter,StringComparison.OrdinalIgnoreCase)||x.Id.Contains(filter,StringComparison.OrdinalIgnoreCase))).OrderBy(x=>x.Name,StringComparer.OrdinalIgnoreCase).ThenBy(x=>x.Id,StringComparer.Ordinal).Take(100);
+    }
 }

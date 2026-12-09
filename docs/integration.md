@@ -1,16 +1,15 @@
 # Integration contract
 
-## Current compatibility
-Updainium master 1.6.3 implements a Tauri deep-link parser and single-instance activation; its frontend handles only nonempty Add. The canonical link used here is updainium://action/add?url=<percent-encoded HTTPS URL>. A nonempty authority and /add path match the existing parser. Opening uses updainium://action/. Portable direct launch forwards the link as a separate argument; registration and cold-start behavior require Windows verification.
+Audited fork master at bbf259cadbae99a60f38627e3b8b884567b811c5 (legacy open/add) and feature/windows-portable-management at f19b599664ccdbf783c1c43105c9ceae80a2b7f9 (actual native CLI). The latter documents API v1 in docs/external-integration.md. The plugin probes capabilities of the installed executable.
 
-## Proposed CLI v1 (explicit opt-in)
-Configure a trusted CLI executable in plugin settings only if that build implements the following:
-- status --json: JSON object with apiVersion: 1.
-- list --json / updates --json: object with apiVersion: 1 and apps array. Stable unique id and name are required; installedVersion, latestVersion, updateAvailable and portable may be null/absent. updates returns available/eligible updates only.
-- refresh --all / refresh --id ID: explicitly requested refresh, exit zero means accepted, not installed.
-- review --id ID: opens native review UI, exit zero means accepted.
-- JSON stdout only; diagnostics stderr; nonzero exit means failure. No credentials in outputs. Read commands must not activate GUI or fetch network data.
-The plugin does not assume this exists in the current fork. It validates contract version before use. Updainium owns confirmation and installation. Contract evolution is tracked in the fork's issues #2–#6.
+## API v1
+- capabilities --json: apiVersion, appVersion, scheme, readOnly, interactive, directExecutable. Probe and check the requested verb before dispatch.
+- list / updates / status --json: apiVersion, state (ready/partial/missing; error exits nonzero), total, unknown, updateCount, apps. Each app has id, name, installedVersion, latestVersion, updateState, portable, stale, lastCheckedAt and optional sourceUrl. Stale/unknown are never shown as up-to-date. IDs follow upstream ASCII grammar (1–128 characters).
+- open, library, add [URL], refresh --all/--id ID, review --all/--id ID, launch --id ID, remove --id ID, settings. No silent installation; exit zero means handed to OS, not completed.
+- The GUI and CLI must be from the same directory. The CLI automatically resolves adjacent portable marker/app-data. The plugin clears inherited UPDAINIUM_CONFIG_DIR and explicitly supplies the selected GUI path; it does not read private settings. It refuses to dispatch when another identifiable Updainium copy is running.
 
-## Host behavior
-Only selection triggers I/O. Query generation is local and cheap. One request at a time, bounded CLI timeout and output, no shell interpolation, result updates scoped to the originating Flow query/token; switched queries get completion notifications. No direct read of Updainium's settings or private catalog.
+## Legacy
+When a CLI is not present, open uses existing legacy open behavior and add uses updainium://action/add?url=<percent-encoded HTTPS URL>. A manually configured GUI path is invoked directly; otherwise a recognized registered handler supplies the executable or the registered protocol is opened. Other commands need API v1. Cold start on old builds retains their existing deep-link limitations.
+
+## Host contract
+Query generation is local and cheap, and explicit actions run off the UI thread. One operation at a time; per-process 10-second and overall 25-second deadlines, bounded output, cancellation, no shell argument interpolation and no killing GUI descendants. On a pathological blocked OS process-start call the overall deadline frees the UI; a late completion cannot publish results. Result feedback uses the current matching Flow query and token; switched queries get a notification with review action for catalog reads. Catalog results are cached for 60 seconds by settings instance, not across settings changes; interactive catalog actions invalidate them. Native Flow profile settings are written atomically, with legacy settings read only as migration fallback.
