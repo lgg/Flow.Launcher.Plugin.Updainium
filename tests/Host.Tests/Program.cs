@@ -33,7 +33,7 @@ try
     Directory.CreateDirectory(install);
     var gui=Path.Combine(install,"updainium.exe");
     var cli=Path.Combine(install,"updainium-cli.exe");
-    File.WriteAllBytes(gui,[]);File.WriteAllBytes(cli,[]);
+    File.WriteAllBytes(gui,Array.Empty<byte>());File.WriteAllBytes(cli,Array.Empty<byte>());
     File.WriteAllText(Path.Combine(install,"updainium.portable"),"1");
     var real=new IntegrationClient();
     var connection=real.Discover(new(gui,""));
@@ -43,7 +43,7 @@ try
     Check(IntegrationClient.RegisteredExecutable("\""+gui+"\" \"%1\" extra")==null,"reject unrelated protocol arguments");
     Check(IntegrationClient.RegisteredExecutable("cmd.exe /c %1")==null,"reject shell handlers");
     var other=Path.Combine(dir,"other");Directory.CreateDirectory(other);
-    var otherCli=Path.Combine(other,"updainium-cli.exe");File.WriteAllBytes(otherCli,[]);
+    var otherCli=Path.Combine(other,"updainium-cli.exe");File.WriteAllBytes(otherCli,Array.Empty<byte>());
     var exe=Environment.ProcessPath!;
     ProcessStartInfo Start(params string[] args)
     {
@@ -103,11 +103,11 @@ try
     app.Action(new ActionContext());
     await Until(()=>client.LastArgs?.SequenceEqual(new[]{"review","--id","vlc"})==true);
     await Until(()=>changes.Any(e=>e.Results.Any(r=>r.Title=="Request handed to Updainium")));
-    var after=await plugin.QueryAsync(Q("list"),default);
-    Check(!after.Any(x=>x.Title=="VLC"),"interactive review invalidates stale cache");
     int calls=client.Calls;
     app.Action(new ActionContext());
     Check(client.Calls==calls,"obsolete selected row cannot dispatch again");
+    var after=await plugin.QueryAsync(Q("list"),default);
+    Check(!after.Any(x=>x.Title=="VLC"),"interactive review invalidates stale cache");
 
     var blocked=new FakeClient{IgnoreCancellation=true};
     using var timeoutPlugin=new Main(blocked,TimeSpan.FromSeconds(1));
@@ -166,8 +166,8 @@ internal sealed class FakeClient:IIntegrationClient
     public async Task<string> Invoke(Connection connection,IReadOnlyList<string> args,bool interactive,CancellationToken token)
     {
         Interlocked.Increment(ref Calls);LastArgs=args.ToArray();
-        if(args[0]=="capabilities")return """{"apiVersion":1,"appVersion":"1.6.3","scheme":"updainium","readOnly":["list","updates","status"],"interactive":["review","open","add"],"directExecutable":true}""";
-        if(args[0]=="list")
+        if(!interactive&&args.SequenceEqual(new[]{"capabilities","--json"}))return """{"apiVersion":1,"appVersion":"1.6.3","scheme":"updainium","readOnly":["list","updates","status"],"interactive":["review","open","add"],"directExecutable":true}""";
+        if(!interactive&&args.SequenceEqual(new[]{"list","--json"}))
         {
             Entered.TrySetResult(true);if(IgnoreCancellation)await Release.Task;else await Release.Task.WaitAsync(token);
             return """{"apiVersion":1,"state":"ready","total":1,"unknown":0,"updateCount":1,"apps":[{"id":"vlc","name":"VLC","installedVersion":"1","latestVersion":"2","updateState":"update-available","portable":true,"stale":false,"lastCheckedAt":null}]}""";
