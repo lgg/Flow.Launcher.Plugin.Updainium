@@ -26,13 +26,6 @@ public sealed record Command(string Verb, string Argument)
         return url.AbsoluteUri;
     }
 
-    public static string AddLink(string input)
-    {
-        var url = SourceUrl(input) ?? throw new ArgumentException("Enter a public HTTPS repository URL or owner/repo.");
-        return "updainium://action/add?url=" + Uri.EscapeDataString(url);
-    }
-
-    public const string OpenLink = "updainium://action/";
     public static bool ValidId(string? id)=>id is {Length:>0 and <=128} && id.All(c=>char.IsAsciiLetterOrDigit(c)||c is '-' or '_' or '.');
 }
 
@@ -42,7 +35,7 @@ public sealed record AppRow(string Id,string Name,string? InstalledVersion,strin
     public string Detail=>EffectiveState switch{"update-available"=>"Update available","up-to-date"=>"Up to date","not-installed"=>"Not installed",_=>Stale?"Stale — refresh in Updainium":"Unknown"};
 }
 public sealed record Catalog(string State,int Total,int Unknown,int UpdateCount,IReadOnlyList<AppRow> Apps);
-public sealed record Capabilities(string AppVersion,IReadOnlySet<string> ReadOnly,IReadOnlySet<string> Interactive)
+public sealed record Capabilities(string AppVersion,IReadOnlySet<string> ReadOnly,IReadOnlySet<string> Interactive,IReadOnlySet<string> RequiresConfirmation)
 {
     public void Require(string verb,bool read)
     {
@@ -76,8 +69,10 @@ public static class Contract
     public static Capabilities ReadCapabilities(string json)
     {
         using var doc=Read(json);var r=doc.RootElement;
-        if(Text(r,"scheme",64)!="updainium"||!Bool(r,"directExecutable"))throw new FormatException("Not a compatible Updainium CLI.");
-        return new(Text(r,"appVersion",128)??throw new FormatException("Missing CLI version."),Verbs(r,"readOnly"),Verbs(r,"interactive"));
+        if(Text(r,"scheme",64)!="updainium"||!Bool(r,"directExecutable")||!Bool(r,"portable"))throw new FormatException("Not a compatible Updainium CLI.");
+        var confirmation=Verbs(r,"requiresConfirmation");
+        if(!confirmation.Contains("launch")||!confirmation.Contains("remove"))throw new FormatException("CLI does not declare required confirmations.");
+        return new(Text(r,"appVersion",128)??throw new FormatException("Missing CLI version."),Verbs(r,"readOnly"),Verbs(r,"interactive"),confirmation);
     }
     public static Catalog ReadCatalog(string json,string verb)
     {
@@ -97,7 +92,7 @@ public static class Contract
             if((update is "up-to-date" or "update-available")&&(installed==null||latest==null))throw new FormatException("Missing versions.");
             if(update=="not-installed"&&installed!=null)throw new FormatException("Invalid installed state.");
             var source=Text(row,"sourceUrl",4096);
-            if(source!=null && Command.SourceUrl(source)==null)throw new FormatException("Invalid catalog source URL.");
+            if(source!=null && !IsPublicCatalogSource(source))throw new FormatException("Invalid catalog source URL.");
             long? checkedAt=null;
             if(row.TryGetProperty("lastCheckedAt",out var timestamp)&&timestamp.ValueKind!=JsonValueKind.Null)
             {
@@ -105,13 +100,22 @@ public static class Contract
                     throw new FormatException("Invalid check timestamp.");
                 checkedAt=n;
             }
-            rows.Add(new(id!,name,installed,latest,update,Bool(row,"portable"),Bool(row,"stale"),source,checkedAt));
+            var stale=Bool(row,"stale");
+            if(stale&&update!="unknown")throw new FormatException("Stale records must have unknown update state.");
+            rows.Add(new(id!,name,installed,latest,update,Bool(row,"portable"),stale,source,checkedAt));
             if(rows.Count>10000)throw new FormatException("Catalog too large.");
         }
         int expected=verb=="list"?total:verb=="updates"?updates:0;
         if(rows.Count!=expected||(verb=="updates"&&rows.Any(x=>x.EffectiveState!="update-available"))||
            (verb=="list"&&(rows.Count(x=>x.EffectiveState=="update-available")!=updates||rows.Count(x=>x.EffectiveState=="unknown")!=unknown)))throw new FormatException("Catalog summary and records disagree.");
         return new(state,total,unknown,updates,rows.AsReadOnly());
+    }
+    private static bool IsPublicCatalogSource(string source)
+    {
+        if(Command.SourceUrl(source)==null||!Uri.TryCreate(source,UriKind.Absolute,out var uri)||
+            uri.Host is not ("github.com" or "gitlab.com" or "codeberg.org")||!uri.IsDefaultPort)return false;
+        var segments=uri.AbsolutePath.Split('/').Skip(1).ToArray();
+        return segments.Length==2&&segments.All(x=>x.Length>0&&x.All(c=>char.IsAsciiLetterOrDigit(c)||c is '-' or '_' or '.'));
     }
     public static IEnumerable<AppRow> Filter(IEnumerable<AppRow> rows,string query)
     {
