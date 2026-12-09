@@ -4,7 +4,7 @@
   "Name": "Updainium",
   "Description": "Open and manage desktop app sources through Updainium.",
   "Author": "lgg",
-  "Version": "0.2.1",
+  "Version": "0.3.0",
   "Language": "csharp",
   "Website": "https://github.com/lgg/Flow.Launcher.Plugin.Updainium",
   "IcoPath": "Images/icon.png",

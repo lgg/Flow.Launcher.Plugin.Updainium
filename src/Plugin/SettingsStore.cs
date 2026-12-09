@@ -6,15 +6,18 @@ namespace Flow.Launcher.Plugin.Updainium;
 internal sealed class SettingsStore(string directory)
 {
     private string PathName=>Path.Combine(directory,"updainium-integration.json");
-    private static string LegacyPath=>Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),"FlowLauncher.Updainium","settings.json");
     internal IntegrationSettings Load()
     {
-        var path=File.Exists(PathName)?PathName:LegacyPath;
-        if(!File.Exists(path))return new();
-        using var stream=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read);
+        var path=PathName;
+        FileStream stream;
+        try{stream=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read);}
+        catch(FileNotFoundException){return new();}
+        catch(DirectoryNotFoundException){return new();}
+        using var opened=stream;
         if(stream.Length>32768)throw new FormatException("Plugin settings file is too large.");
-        var settings=JsonSerializer.Deserialize<IntegrationSettings>(stream)??throw new FormatException("Invalid plugin settings.");
-        return new(settings.GuiPath??"",settings.CliPath??"");
+        var settings=JsonSerializer.Deserialize<IntegrationSettings>(stream,new JsonSerializerOptions{UnmappedMemberHandling=System.Text.Json.Serialization.JsonUnmappedMemberHandling.Disallow})??throw new FormatException("Invalid plugin settings.");
+        if(settings.CliPath==null)throw new FormatException("Invalid CLI path in settings.");
+        return settings;
     }
     internal void Save(IntegrationSettings settings)
     {
