@@ -9,8 +9,11 @@ internal sealed class SettingsStore(string directory)
     internal IntegrationSettings Load()
     {
         var path=PathName;
-        if(!File.Exists(path))return new();
-        using var stream=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read);
+        FileStream stream;
+        try{stream=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read);}
+        catch(FileNotFoundException){return new();}
+        catch(DirectoryNotFoundException){return new();}
+        using var opened=stream;
         if(stream.Length>32768)throw new FormatException("Plugin settings file is too large.");
         var settings=JsonSerializer.Deserialize<IntegrationSettings>(stream,new JsonSerializerOptions{UnmappedMemberHandling=System.Text.Json.Serialization.JsonUnmappedMemberHandling.Disallow})??throw new FormatException("Invalid plugin settings.");
         if(settings.CliPath==null)throw new FormatException("Invalid CLI path in settings.");
