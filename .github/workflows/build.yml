@@ -1,4 +1,4 @@
-name: Build and test
+name: Build, test and release
 on:
   push:
     branches: [master]
@@ -39,6 +39,7 @@ jobs:
             if (-not (Test-Path -LiteralPath (Join-Path package $item) -PathType Leaf)) { throw "Missing $item" }
           }
           if (Test-Path package/Flow.Launcher.Plugin.dll) { throw 'Host API must not be bundled' }
+          if ($manifest.MinimumAppVersion -cne '2.1.4') { throw 'Unexpected minimum Flow Launcher version' }
           $packed = Get-Content src/Plugin/plugin.json -Raw | ConvertFrom-Json
           if ($packed.ID -cne $manifest.ID -or $packed.Version -cne $manifest.Version) { throw 'Packaged manifest mismatch' }
           $dllVersion = [Reflection.AssemblyName]::GetAssemblyName((Resolve-Path (Join-Path package $manifest.ExecuteFileName)).Path).Version
@@ -59,3 +60,66 @@ jobs:
           name: Updainium-plugin
           path: output/
           if-no-files-found: error
+  release:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    needs: validate
+    runs-on: windows-2025
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Updainium-plugin
+          path: output
+      - name: Publish verified release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = (Resolve-Path output/Flow.Launcher.Plugin.Updainium.zip).Path
+          $sums = (Resolve-Path output/SHA256SUMS.txt).Path
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ((Get-Content $sums -Raw).Trim() -cne "$hash  Flow.Launcher.Plugin.Updainium.zip") { throw 'Artifact checksum mismatch' }
+          $archive = [System.IO.Compression.ZipFile]::OpenRead($zip)
+          try {
+            $entry = $archive.GetEntry('plugin.json')
+            if (-not $entry) { throw 'Missing plugin manifest' }
+            $reader = [System.IO.StreamReader]::new($entry.Open())
+            try { $manifest = $reader.ReadToEnd() | ConvertFrom-Json } finally { $reader.Dispose() }
+          } finally { $archive.Dispose() }
+          if ($manifest.Version -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid release version' }
+          $tag = "v$($manifest.Version)"
+          $repo = $env:GITHUB_REPOSITORY
+          $releases = gh api "repos/$repo/releases?per_page=100"
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot inspect releases' }
+          $existing = @($releases | ConvertFrom-Json | Where-Object tag_name -CEQ $tag)
+          if ($existing.Count -gt 1) { throw 'Duplicate release' }
+          if ($existing.Count -eq 1) {
+            $release = $existing[0]
+            if ($release.draft) { throw "Draft $tag already exists; inspect it before publishing" }
+            $ref = gh api "repos/$repo/git/ref/tags/$tag"
+            if ($LASTEXITCODE -ne 0) { throw 'Cannot verify existing tag' }
+            $target = ($ref | ConvertFrom-Json).object.sha
+            if ($target -cne $env:GITHUB_SHA) { throw "Version $tag already belongs to another commit; bump the version" }
+            $asset = @($release.assets | Where-Object name -CEQ 'Flow.Launcher.Plugin.Updainium.zip')
+            if ($asset.Count -ne 1 -or $asset[0].digest -cne "sha256:$hash") { throw 'Existing release asset does not match the tested artifact' }
+            Write-Host "Release $tag is already published for this commit."
+            exit 0
+          }
+          $notes = "Requires Flow Launcher 2.1.4+ and Updainium 1.7.0+ (current Windows API v1). Built and tested on Windows. The ZIP is the tested plugin artifact; SHA256SUMS.txt verifies its integrity."
+          gh release create $tag $zip $sums --repo $repo --target $env:GITHUB_SHA --title "Updainium for Flow Launcher $tag" --notes $notes --draft
+          if ($LASTEXITCODE -ne 0) { throw 'Draft release creation failed' }
+          $release = gh api "repos/$repo/releases/tags/$tag"
+          if ($LASTEXITCODE -ne 0) {
+            $release = gh release view $tag --repo $repo --json assets,isDraft,tagName,targetCommitish
+            if ($LASTEXITCODE -ne 0) { throw 'Cannot inspect uploaded draft assets' }
+          }
+          $data = $release | ConvertFrom-Json
+          $asset = @($data.assets | Where-Object name -CEQ 'Flow.Launcher.Plugin.Updainium.zip')
+          $checksum = @($data.assets | Where-Object name -CEQ 'SHA256SUMS.txt')
+          if ($asset.Count -ne 1 -or $checksum.Count -ne 1 -or $asset[0].size -ne (Get-Item $zip).Length -or $checksum[0].size -ne (Get-Item $sums).Length) { throw 'Draft assets are incomplete' }
+          if ($asset[0].digest -and $asset[0].digest -cne "sha256:$hash") { throw 'Draft ZIP digest mismatch' }
+          gh release edit $tag --repo $repo --draft=false --latest
+          if ($LASTEXITCODE -ne 0) { throw 'Release publication failed' }
