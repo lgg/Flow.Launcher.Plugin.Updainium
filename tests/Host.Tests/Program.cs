@@ -105,6 +105,7 @@ try
     {
         var q=new Query{ActionKeyword="upd",SearchTerms=search.Split(' ')};
         typeof(Query).GetProperty(nameof(Query.Search))!.SetValue(q,search);
+        typeof(Query).GetProperty(nameof(Query.OriginalQuery))!.SetValue(q,"upd "+search);
         return q;
     }
     async Task Until(Func<bool> done)
@@ -207,9 +208,12 @@ public class FakeFlow:DispatchProxy
     public int Reviews;
     protected override object? Invoke(MethodInfo? targetMethod,object?[]? args)
     {
-        if(targetMethod?.Name=="ShowMsgWithButton")Interlocked.Increment(ref Reviews);
-        var type=targetMethod?.ReturnType;
-        return type==null||type==typeof(void)||!type.IsValueType?null:Activator.CreateInstance(type);
+        switch(targetMethod?.Name)
+        {
+            case "ShowMsgWithButton":Interlocked.Increment(ref Reviews);return null;
+            case "ShowMsg":case "LogWarn":case "ChangeQuery":return null;
+            default:throw new InvalidOperationException("Unexpected Flow API: "+targetMethod?.Name);
+        }
     }
 }
 internal sealed class FakeClient:IIntegrationClient
