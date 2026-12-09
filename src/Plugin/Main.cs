@@ -1,185 +1,280 @@
-using System.IO;
-using System.Threading;
 using System.Windows.Controls;
 using Updainium.Integration;
 
 namespace Flow.Launcher.Plugin.Updainium;
 
-public sealed class Main : IAsyncPlugin, ISettingProvider, IResultUpdated, IDisposable
+public sealed class Main : IAsyncPlugin,ISettingProvider,IResultUpdated,IDisposable
 {
-    private const string Icon = "Images/icon.png";
-    private PluginInitContext context = null!;
-    private IntegrationSettings settings = new();
-    private string? startupError;
-    private readonly OperationGate gate = new();
-    private readonly CancellationTokenSource lifetime = new();
+    private const string Icon="Images/icon.png";
+    private PluginInitContext context=null!;
+    private readonly IIntegrationClient client;
+    private readonly CancellationTokenSource lifetime=new();
+    private readonly OperationGate gate=new();
+    private readonly SemaphoreSlim saveGate=new(1,1);
     private readonly CancellationToken lifetimeToken;
-    private sealed record View(Query Query, CancellationToken Token);
+    private SettingsStore? store;
+    private IntegrationSettings settings=new();
+    private string? startupError;
+    private sealed record View(Query Query,CancellationToken Token,string Keyword,Command Command,IntegrationSettings Config);
+    private sealed record Cached(IntegrationSettings Config,Catalog Catalog,DateTimeOffset Expires);
+    private sealed record Reply(string Title,string Detail,Catalog? Catalog=null,string? ReadVerb=null,bool Invalidate=false);
     private View? current;
+    private Cached? listCache,updatesCache;
+    private long serial;
     private int disposed;
     public event ResultUpdatedEventHandler? ResultsUpdated;
 
-    public Main() { lifetimeToken = lifetime.Token; }
+    public Main():this(new IntegrationClient()){}
+    internal Main(IIntegrationClient client){this.client=client;lifetimeToken=lifetime.Token;}
+
     public async Task InitAsync(PluginInitContext ctx)
     {
-        context = ctx;
-        try { settings = await Task.Run(SettingsStore.Load).ConfigureAwait(false); }
-        catch { startupError = "Could not read plugin settings. Review and save the executable paths."; }
+        context=ctx;
+        try
+        {
+            var directory=ctx.CurrentPluginMetadata.PluginSettingsDirectoryPath;
+            if(string.IsNullOrWhiteSpace(directory))throw new InvalidOperationException("Flow did not supply a settings directory.");
+            store=new(directory);
+            Volatile.Write(ref settings,await Task.Run(store.Load).ConfigureAwait(false));
+        }
+        catch{Volatile.Write(ref startupError,"Could not load plugin settings. Review and save the executable paths.");}
     }
-    public Control CreateSettingPanel() => new SettingsPanel(Volatile.Read(ref settings), async value =>
+    public Control CreateSettingPanel()=>new SettingsPanel(Volatile.Read(ref settings),Save);
+    internal async Task Save(IntegrationSettings value)
     {
-        await Task.Run(() => SettingsStore.Save(value));
-        Volatile.Write(ref settings,value);
-        startupError = null;
-    });
+        await saveGate.WaitAsync(lifetimeToken).ConfigureAwait(false);
+        try
+        {
+            var target=store??throw new InvalidOperationException("Plugin settings directory is unavailable.");
+            await Task.Run(()=>{client.Discover(value);target.Save(value);},lifetimeToken).ConfigureAwait(false);
+            Volatile.Write(ref settings,value);ClearCache();Volatile.Write(ref startupError,null);
+        }
+        finally{saveGate.Release();}
+    }
     public void Dispose()
     {
-        if (Interlocked.Exchange(ref disposed,1) != 0) return;
-        lifetime.Cancel();
-        lifetime.Dispose();
+        if(Interlocked.Exchange(ref disposed,1)!=0)return;
+        lifetime.Cancel();ClearCache();Volatile.Write(ref current,null);
     }
 
-    public Task<List<Result>> QueryAsync(Query query, CancellationToken token)
+    public Task<List<Result>> QueryAsync(Query query,CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
-        var view = new View(query,token);
+        if(Volatile.Read(ref disposed)!=0)return Task.FromResult(new List<Result>());
+        var keyword=string.IsNullOrWhiteSpace(query.ActionKeyword)?"upd":query.ActionKeyword;
+        var view=new View(query,token,keyword,Command.Parse(query.Search),Volatile.Read(ref settings));
         Volatile.Write(ref current,view);
-        var keyword = string.IsNullOrWhiteSpace(query.ActionKeyword) ? "upd" : query.ActionKeyword;
-        var cmd = Command.Parse(query.Search);
-        var cfg = Volatile.Read(ref settings);
-        List<Result> result;
-        if (cmd.Verb == "help")
-        {
-            result = [
-                Run(view,"Open Updainium","Open or restore the desktop app.",cfg,() => Open(cfg,Command.OpenLink)),
-                Nav(keyword,"Add application","Enter a repository URL or owner/repo.","add "),
-                Nav(keyword,"List applications","Browse tracked apps with a compatible CLI.","list"),
-                Nav(keyword,"Review updates","Review available updates with a compatible CLI.","review"),
-                Nav(keyword,"Check updates","Refresh through a compatible CLI.","update"),
-                Nav(keyword,"Integration status","Inspect protocol and configured executables.","status"),
-                Nav(keyword,"Plugin settings","Configure executable paths.","settings")
-            ];
-        }
-        else if (cmd.Verb == "open" && cmd.Argument.Length == 0)
-            result = [Run(view,"Open Updainium","Open or restore the desktop app.",cfg,() => Open(cfg,Command.OpenLink))];
-        else if (cmd.Verb == "add")
-        {
-            var url = Command.SourceUrl(cmd.Argument);
-            result = url == null ? [Info("Enter a repository URL","Example: upd add owner/repo. Use an HTTPS repository without credentials or query parameters.")]
-                : [Run(view,"Add " + url,"Open Updainium's native form; nothing is installed automatically.",cfg,() => Open(cfg,Command.AddLink(url)))];
-        }
-        else if (cmd.Verb == "settings")
-            result = [Info("Plugin settings","Flow Launcher Settings → Plugins → Updainium. Configure the GUI path and optional compatible CLI.")];
-        else if (cmd.Verb == "status")
-            result = [Run(view,"Check integration status","Inspect the registered protocol and configured executable paths.",cfg,() => Status(cfg))];
-        else if (cmd.Verb is "list" or "review" or "update")
-        {
-            if (string.IsNullOrWhiteSpace(cfg.CliPath))
-                result = [Info("External CLI not configured","The current Updainium fork has open/add support; these commands need its future CLI."),
-                    Run(view,"Open Updainium instead","Use the native library and update controls.",cfg,() => Open(cfg,Command.OpenLink))];
-            else if (cmd.Verb == "update" && (cmd.Argument.StartsWith('-') || cmd.Argument.Length > 256 || cmd.Argument.Any(char.IsControl)))
-                result = [Info("Invalid application ID","Use update all or a stable app ID.")];
-            else
-                result = [Run(view,cmd.Verb == "update" ? "Request update check" : "Load " + (cmd.Verb == "list" ? "applications" : "available updates"),
-                    "Select to query Updainium; no requests are made while typing.",cfg,() => External(view,cfg,cmd))];
-        }
-        else
-        {
-            var choices = new[] { "open","add","install","list","search","review","updates","update","status","settings","help" };
-            result = choices.Where(x=>x.StartsWith(cmd.Verb,StringComparison.OrdinalIgnoreCase)).Select(x=>Nav(keyword,x,"Complete command",x)).ToList();
-            if (result.Count == 0) result.Add(Info("Unknown command","Type " + keyword + " help."));
-        }
-        if (startupError != null) result.Add(Info("Settings warning",startupError));
-        if (gate.IsBusy) result.Insert(0,Info("An Updainium request is running","Wait for its result before dispatching another action."));
-        return Task.FromResult(result);
+        return Task.FromResult(Build(view));
     }
 
-    private static Result Info(string title,string detail) => new() { Title=title,SubTitle=detail,IcoPath=Icon,Score=60,Action=_=>false };
-    private Result Nav(string keyword,string title,string detail,string command) => new() { Title=title,SubTitle=detail,IcoPath=Icon,Score=80,
-        Action=_=>{context.API.ChangeQuery(keyword + " " + command,true);return false;} };
-    private Result Run(View view,string title,string detail,IntegrationSettings cfg,Func<Task<List<Result>>> work) => new()
+    private List<Result> Build(View v)
     {
-        Title=title,SubTitle=detail,IcoPath=Icon,Score=100,
+        var cmd=v.Command;
+        List<Result> rows;
+        if(cmd.Verb!="add"&&(cmd.Argument.Length>1024||cmd.Argument.Any(char.IsControl)))return [Info("Invalid argument","Use a shorter argument without control characters.")];
+        switch(cmd.Verb)
+        {
+            case "help" when cmd.Argument.Length==0:
+                rows=[
+                    Interactive(v,"Open Updainium","Open or restore the desktop app.",["open"],Command.OpenLink),
+                    Nav(v,"Add application","Open the form or enter a source URL.","add "),
+                    Nav(v,"List applications","Browse and filter the local catalog.","list"),
+                    Nav(v,"Review updates","Review confirmed available updates.","review"),
+                    Nav(v,"Check updates","Request a refresh, not an installation.","update"),
+                    Nav(v,"Launch application","Select a tracked application.","launch "),
+                    Nav(v,"Remove source","Requires confirmation in Updainium.","remove "),
+                    Nav(v,"Integration status","Inspect CLI and catalog availability.","status"),
+                    Nav(v,"Updainium settings","Open native application settings.","appsettings"),
+                    Nav(v,"Plugin settings","Configure executable paths.","settings")];break;
+            case "open" when cmd.Argument.Length==0:
+                rows=[Interactive(v,"Open Updainium","Open or restore the desktop app.",["open"],Command.OpenLink)];break;
+            case "add":
+                if(cmd.Argument.Length==0)
+                    rows=[Interactive(v,"Open add application form","Requires API v1; or type an HTTPS repository URL.",["add"])];
+                else if(Command.SourceUrl(cmd.Argument) is {} url)
+                    rows=[Interactive(v,"Add "+url,"Open the native form. Installation requires approval.",["add",url],Command.AddLink(url))];
+                else rows=[Info("Invalid repository URL","Use an HTTPS repository URL or owner/repo, without credentials, query or fragment.")];
+                break;
+            case "library" when cmd.Argument.Length==0:
+                rows=[Interactive(v,"Open application library","Open Updainium's library.",["library"],Command.OpenLink)];break;
+            case "appsettings" when cmd.Argument.Length==0:
+                rows=[Interactive(v,"Open Updainium settings","Open the native settings page.",["settings"])];break;
+            case "settings" when cmd.Argument.Length==0:
+                rows=[Info("Plugin settings","Flow Launcher Settings → Plugins → Updainium. Select a portable copy or use automatic discovery.")];break;
+            case "status" when cmd.Argument.Length==0:
+                rows=[Run(v,"Check integration status","Discover the CLI and inspect the local catalog.",ct=>Status(v.Config,ct))];break;
+            case "update" when cmd.Argument.Length==0||cmd.Argument.Equals("all",StringComparison.OrdinalIgnoreCase):
+                rows=[Interactive(v,"Check all updates","Request a refresh in Updainium. No installation.",["refresh","--all"])];break;
+            case "review" when cmd.Argument.Equals("all",StringComparison.OrdinalIgnoreCase):
+                rows=[Interactive(v,"Review all updates in Updainium","Open the native updates view.",["review","--all"])];break;
+            case "list":case "review":case "update":case "launch":case "remove":
+                rows=CatalogRows(v);break;
+            default:
+                string[] choices=["open","add","install","list","search","review","updates","update","library","launch","remove","status","appsettings","settings","help"];
+                rows=cmd.Argument.Length==0?choices.Where(x=>x.StartsWith(cmd.Verb,StringComparison.OrdinalIgnoreCase))
+                    .Select(x=>Nav(v,x,"Complete command",x)).ToList():[];
+                if(rows.Count==0)rows.Add(Info("Unknown command or invalid arguments","Type "+v.Keyword+" help."));
+                break;
+        }
+        if(Volatile.Read(ref startupError) is {} warning)rows.Add(Info("Settings warning",warning));
+        if(gate.IsBusy)rows.Insert(0,Info("An Updainium request is running","You can keep typing; another request can be sent when it completes.",120));
+        return rows;
+    }
+    private Cached? Cache(View v,string verb)
+    {
+        var cache=verb=="updates"?Volatile.Read(ref updatesCache):Volatile.Read(ref listCache);
+        return cache!=null&&ReferenceEquals(cache.Config,v.Config)&&cache.Expires>DateTimeOffset.UtcNow?cache:null;
+    }
+    private List<Result> CatalogRows(View v)
+    {
+        string verb=v.Command.Verb=="review"?"updates":"list";
+        var cache=Cache(v,verb);
+        var rows=new List<Result>();
+        if(cache!=null)
+        {
+            var catalog=cache.Catalog;
+            if(catalog.State=="missing")rows.Add(Info("No catalog yet","Open Updainium and add your first application."));
+            if(catalog.State=="partial"||catalog.Unknown>0)rows.Add(Info("Catalog partially checked",catalog.Unknown+" applications have unknown or stale status. Refresh in Updainium."));
+            foreach(var app in Contract.Filter(catalog.Apps,v.Command.Argument))
+            {
+                var action=v.Command.Verb switch{"update"=>"refresh","launch"=>"launch","remove"=>"remove",_=>"review"};
+                var detail=(app.InstalledVersion??"Not detected")+" → "+(app.LatestVersion??"Unknown")+" · "+app.Detail+(app.Portable?" · Portable":" · Standard");
+                if(action=="remove")detail+=" · Confirm removal in Updainium";
+                if(action=="launch")detail+=" · Confirm launch in Updainium";
+                rows.Add(Interactive(v,app.Name,detail,[action,"--id",app.Id],score:100));
+            }
+            if(!rows.Any(x=>x.Score==100))rows.Add(Info("No matching applications",verb=="updates"?"No confirmed updates match; unknown entries may need refresh.":"Change the filter or open the library."));
+        }
+        rows.Add(Run(v,cache==null?(verb=="updates"?"Load available updates":"Load applications"):"Reload catalog",
+            "Read local Updainium data; no network check.",ct=>ReadCatalog(v.Config,verb,ct),cache==null?100:75));
+        rows.Add(Interactive(v,"Open Updainium instead","Use the native library if the CLI is unavailable.",["open"],Command.OpenLink,40));
+        return rows;
+    }
+
+    private static Result Info(string title,string detail,int score=60)=>new(){Title=title,SubTitle=detail,IcoPath=Icon,Score=score,Action=_=>false};
+    private Result Nav(View v,string title,string detail,string command)=>new(){Title=title,SubTitle=detail,IcoPath=Icon,Score=80,
+        Action=_=>{if(IsView(v))context.API.ChangeQuery(v.Keyword+" "+command,true);return false;}};
+    private Result Interactive(View v,string title,string detail,string[] args,string? legacy=null,int score=100)=>
+        Run(v,title,detail,ct=>Dispatch(v.Config,args,legacy,ct),score);
+    private Result Run(View v,string title,string detail,Func<CancellationToken,Task<Reply>> work,int score=100)=>new()
+    {
+        Title=title,SubTitle=detail,IcoPath=Icon,Score=score,
         Action=actionContext=>
         {
-            if (Volatile.Read(ref disposed)!=0 || view.Token.IsCancellationRequested || !ReferenceEquals(Volatile.Read(ref current),view)) return false;
-            if (!ReferenceEquals(cfg,Volatile.Read(ref settings))) { context.API.ShowMsg("Updainium","Settings changed. Run the command again."); return false; }
-            if (!gate.TryEnter()) { context.API.ShowMsg("Updainium","A request is already in progress."); return false; }
-            _ = Execute(view,title,work);
+            if(!IsView(v))return false;
+            if(!gate.TryEnter()){Notice("Updainium","A request is already in progress.");return false;}
+            long id=Interlocked.Increment(ref serial);
+            _=Execute(v,id,title,work);
             return false;
         }
     };
-    private async Task Execute(View view,string title,Func<Task<List<Result>>> work)
+    private bool IsView(View v)=>Volatile.Read(ref disposed)==0&&!v.Token.IsCancellationRequested&&
+        ReferenceEquals(Volatile.Read(ref current),v)&&ReferenceEquals(Volatile.Read(ref settings),v.Config);
+    private View? Matching(View original)
     {
-        var task = Task.Run(work);
+        var active=Volatile.Read(ref current);
+        return active!=null&&IsView(active)&&ReferenceEquals(active.Config,original.Config)&&
+            active.Keyword==original.Keyword&&active.Command==original.Command?active:null;
+    }
+
+    private async Task Execute(View v,long id,string title,Func<CancellationToken,Task<Reply>> work)
+    {
+        using var deadline=CancellationTokenSource.CreateLinkedTokenSource(lifetimeToken);
+        deadline.CancelAfter(TimeSpan.FromSeconds(25));
+        Reply? reply=null;string? error=null;Task<Reply>? task=null;
         try
         {
-            Publish(view,[Info("Working…",title)]);
-            var result = await task.WaitAsync(TimeSpan.FromSeconds(18),lifetimeToken).ConfigureAwait(false);
-            if (Volatile.Read(ref disposed)!=0) return;
-            Publish(view,result);
-            if (!IsCurrent(view)) context.API.ShowMsg("Updainium",result.FirstOrDefault()?.Title ?? "Request completed.");
+            Publish(v,[Info("Working…",title,120)]);
+            task=Task.Run(()=>work(deadline.Token),deadline.Token);
+            reply=await task.WaitAsync(deadline.Token).ConfigureAwait(false);
+            if(ReferenceEquals(Volatile.Read(ref settings),v.Config)&&Volatile.Read(ref disposed)==0)
+            {
+                if(reply.Invalidate)ClearCache();
+                if(reply.Catalog is {} catalog&&reply.ReadVerb is {} verb)
+                {
+                    var cache=new Cached(v.Config,catalog,DateTimeOffset.UtcNow.AddSeconds(60));
+                    if(verb=="updates")Volatile.Write(ref updatesCache,cache);else Volatile.Write(ref listCache,cache);
+                }
+            }
         }
-        catch (Exception ex)
+        catch(Exception ex)
         {
-            if (Volatile.Read(ref disposed)!=0) return;
-            string detail = ex is TimeoutException or OperationCanceledException ? "Request timed out. Check Updainium before retrying." :
-                ex is InvalidOperationException or FormatException or ArgumentException ? ex.Message : "Could not contact Updainium. Check the configured path or protocol.";
-            Publish(view,[Info("Updainium request failed",detail)]);
-            if (!IsCurrent(view)) context.API.ShowMsg("Updainium request failed",detail);
-            context.API.LogWarn(nameof(Main),"External request failed: " + ex.GetType().Name);
+            error=ex is TimeoutException or OperationCanceledException?"Request timed out. Check Updainium before retrying.":
+                ex is InvalidOperationException or FormatException or ArgumentException?ex.Message:"Could not contact Updainium. Check the executable paths.";
+            if(Volatile.Read(ref disposed)==0)context.API.LogWarn(nameof(Main),"External request failed: "+ex.GetType().Name);
         }
         finally
         {
-            // If Windows shell activation is still blocked, keep the gate until it returns.
-            if (task.IsCompleted) gate.Exit();
-            else _ = task.ContinueWith(t=>{ _ = t.Exception; gate.Exit(); },CancellationToken.None,TaskContinuationOptions.ExecuteSynchronously,TaskScheduler.Default);
+            if(task!=null)_=task.ContinueWith(t=>{_=t.Exception;},CancellationToken.None,TaskContinuationOptions.OnlyOnFaulted|TaskContinuationOptions.ExecuteSynchronously,TaskScheduler.Default);
+            gate.Exit();
+        }
+        if(Volatile.Read(ref disposed)!=0||Volatile.Read(ref serial)!=id)return;
+        var active=Matching(v);
+        if(active!=null)
+        {
+            var rows=Build(active);
+            if(error!=null)rows.Insert(0,Info("Updainium request failed",error,120));
+            else if(reply!=null)rows.Insert(0,Info(reply.Title,reply.Detail,120));
+            Publish(active,rows);
+        }
+        else if(ReferenceEquals(Volatile.Read(ref settings),v.Config))
+        {
+            if(reply?.Catalog!=null&&error==null)ReviewNotice(reply.Title,reply.Detail,v);
+            else Notice(error!=null?"Updainium request failed":reply?.Title??"Updainium",error??reply?.Detail??"Request completed.");
         }
     }
-    private bool IsCurrent(View view) => Volatile.Read(ref disposed)==0 && !view.Token.IsCancellationRequested && ReferenceEquals(Volatile.Read(ref current),view);
-    private void Publish(View view,List<Result> results)
+    private void Publish(View v,List<Result> rows)
     {
-        if (!IsCurrent(view)) return;
-        try { ResultsUpdated?.Invoke(this,new ResultUpdatedEventArgs { Query=view.Query,Token=view.Token,Results=results }); }
-        catch (Exception ex) { context.API.LogWarn(nameof(Main),"Result feedback failed: " + ex.GetType().Name); }
+        if(!IsView(v))return;
+        try{ResultsUpdated?.Invoke(this,new ResultUpdatedEventArgs{Query=v.Query,Token=v.Token,Results=rows});}
+        catch(Exception ex){context.API.LogWarn(nameof(Main),"Result feedback failed: "+ex.GetType().Name);}
     }
-    private static Task<List<Result>> Open(IntegrationSettings cfg,string link)
+    private void Notice(string title,string detail)
     {
-        IntegrationClient.Open(cfg,link);
-        return Task.FromResult(new List<Result>{Info("Request handed to Updainium","Review the opened application window. Delivery is not installation confirmation.")});
+        if(Volatile.Read(ref disposed)!=0)return;
+        try{context.API.ShowMsg(title,detail);}catch(Exception ex){context.API.LogWarn(nameof(Main),"Notification failed: "+ex.GetType().Name);}
     }
-    private async Task<List<Result>> Status(IntegrationSettings cfg)
+    private void ReviewNotice(string title,string detail,View v)
     {
-        bool protocol = IntegrationClient.ProtocolRegistered();
-        var result = new List<Result>{Info(protocol ? "Protocol registered" : "Protocol not registered", "Windows updainium:// handler"),
-            Info(string.IsNullOrWhiteSpace(cfg.GuiPath) ? "Using registered protocol" : File.Exists(cfg.GuiPath) ? "GUI executable found" : "GUI executable missing","Configure a portable executable in plugin settings.")};
-        if (string.IsNullOrWhiteSpace(cfg.CliPath)) result.Add(Info("CLI not configured","Open/add compatibility mode."));
+        if(Volatile.Read(ref disposed)!=0)return;
+        try{context.API.ShowMsgWithButton(title,"Review results",()=>{
+            if(Volatile.Read(ref disposed)==0&&ReferenceEquals(Volatile.Read(ref settings),v.Config))
+                context.API.ChangeQuery(v.Keyword+" "+v.Query.Search,true);
+        },detail);}catch(Exception){Notice(title,detail);}
+    }
+    private void ClearCache(){Volatile.Write(ref listCache,null);Volatile.Write(ref updatesCache,null);}
+    private async Task<Capabilities> Probe(Connection connection,CancellationToken ct)=>
+        Contract.ReadCapabilities(await client.Invoke(connection,["capabilities","--json"],false,ct).ConfigureAwait(false));
+    private async Task<Reply> Dispatch(IntegrationSettings cfg,string[] args,string? legacy,CancellationToken ct)
+    {
+        var connection=client.Discover(cfg);
+        if(connection.Cli==null)
+        {
+            if(legacy==null)throw new InvalidOperationException("This action requires the external CLI. Open Updainium or install a build with API v1.");
+            await client.OpenLegacy(connection,legacy,ct).ConfigureAwait(false);
+        }
         else
         {
-            using var status = Contract.Read(await IntegrationClient.CliAsync(cfg,["status","--json"],lifetimeToken));
-            result.Add(Info("CLI contract v1 detected","External JSON queries enabled for this configured executable."));
+            var capabilities=await Probe(connection,ct).ConfigureAwait(false);
+            capabilities.Require(args[0],false);
+            await client.Invoke(connection,args,true,ct).ConfigureAwait(false);
         }
-        return result;
+        return new("Request handed to Updainium","Review the native application window. Delivery does not confirm completion.",Invalidate:args[0] is "add" or "refresh" or "remove" or "review");
     }
-    private async Task<List<Result>> External(View view,IntegrationSettings cfg,Command command)
+    private async Task<Reply> ReadCatalog(IntegrationSettings cfg,string verb,CancellationToken ct)
     {
-        using var status = Contract.Read(await IntegrationClient.CliAsync(cfg,["status","--json"],lifetimeToken));
-        if (command.Verb == "update")
-        {
-            string[] args = command.Argument.Length==0 || command.Argument.Equals("all",StringComparison.OrdinalIgnoreCase)
-                ? ["refresh","--all"] : ["refresh","--id",command.Argument];
-            await IntegrationClient.CliAsync(cfg,args,lifetimeToken);
-            return [Info("Refresh request accepted","Check Updainium for completion and review. No installation was requested.")];
-        }
-        var rows = Contract.Apps(await IntegrationClient.CliAsync(cfg,[command.Verb=="review"?"updates":"list","--json"],lifetimeToken));
-        var result = Contract.Filter(rows,command.Argument).Select(x=>Run(view,x.Name,
-            (x.InstalledVersion??"Unknown") + " → " + (x.LatestVersion??"Unknown") + " · " +
-            (x.UpdateAvailable is true?"Update available":x.UpdateAvailable is false?"No known update":"Status unknown") +
-            (x.Portable is true?" · Portable":""),cfg,async ()=>
-            {
-                await IntegrationClient.CliAsync(cfg,["review","--id",x.Id],lifetimeToken);
-                return [Info("Review requested","Complete any installation in Updainium.")];
-            })).ToList();
-        return result.Count==0 ? [Info("No matching applications","Review the Updainium library or change the filter.")] : result;
+        var connection=client.Discover(cfg);
+        var caps=await Probe(connection,ct).ConfigureAwait(false);caps.Require(verb,true);
+        var catalog=Contract.ReadCatalog(await client.Invoke(connection,[verb,"--json"],false,ct).ConfigureAwait(false),verb);
+        return new("Catalog loaded",catalog.Total+" tracked · "+catalog.UpdateCount+" updates · "+catalog.Unknown+" unknown ("+catalog.State+")",catalog,verb);
+    }
+    private async Task<Reply> Status(IntegrationSettings cfg,CancellationToken ct)
+    {
+        var connection=client.Discover(cfg);
+        var mode=connection.Portable?"Portable":connection.Gui!=null?"Installed / explicit GUI":connection.Registered?"Registered protocol":"Not detected";
+        if(connection.Cli==null)return new("Integration: "+mode,"CLI unavailable. Open/add URL use legacy compatibility; other actions require API v1.");
+        var caps=await Probe(connection,ct).ConfigureAwait(false);caps.Require("status",true);
+        var catalog=Contract.ReadCatalog(await client.Invoke(connection,["status","--json"],false,ct).ConfigureAwait(false),"status");
+        return new("Updainium "+caps.AppVersion+" · "+mode,"API v1 · catalog "+catalog.State+" · "+catalog.Total+" tracked · "+catalog.UpdateCount+" updates · "+catalog.Unknown+" unknown");
     }
 }
