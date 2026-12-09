@@ -1,6 +1,6 @@
 # Windows verification
 
-CI runs Core.Tests (actual API v1 fixtures, URL/ID validation, catalog consistency, filter and gate) and Host.Tests (Flow host mock, duplicate dispatch, switching queries, cache invalidation, CLI argument boundaries, timeout/cancellation/overflow, process ownership, late completion recovery, executable discovery, missing CLI rejection, current capability checks and live catalog revalidation, live WPF theme resources and persistence/corrupt-settings recovery). It packages the plugin and checks version/manifest/ZIP integrity.
+CI runs Core.Tests (actual API v1 fixtures, URL/ID validation, catalog consistency, filter and gate) and Host.Tests (Flow host mock, duplicate dispatch, switching queries, cache invalidation, CLI argument boundaries, timeout/cancellation/overflow, process ownership, late completion recovery, executable discovery, missing CLI rejection, current capability checks and live catalog revalidation, live WPF theme resources and persistence/corrupt-settings recovery). A separate executable fixture is run through the production integration client to verify actual process arguments, working directory, environment isolation and JSON output; it does not pretend to be the real Updainium build. Close real Updainium before running the local host suite. It packages the plugin and checks version/manifest/ZIP integrity.
 
 Physical smoke tests still required:
 1. Install the artifact in Flow Launcher 2.1+, switch light/dark themes with settings open; inspect focus, caret, buttons, icon and scrolling at small window sizes.
