@@ -9,12 +9,9 @@
  <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"><StackPanel Margin="16" MaxWidth="760">
   <TextBlock Text="Updainium" FontSize="20" FontWeight="SemiBold" Margin="0,0,0,6"/>
   <TextBlock Text="Connect the launcher to your desktop application updater." TextWrapping="Wrap" Foreground="{DynamicResource Color04B}" Margin="0,0,0,20"/>
-  <TextBlock Text="Updainium executable (optional)" FontWeight="SemiBold" Margin="0,0,0,6"/>
-  <DockPanel><Button x:Name="GuiBrowse" DockPanel.Dock="Right" Content="Browse…" Click="BrowseGui" Margin="8,0,0,0"/><TextBox x:Name="Gui" AutomationProperties.Name="Updainium executable path"/></DockPanel>
-  <TextBlock Text="Leave both fields empty to discover the registered installation and its adjacent CLI. For portable use, select updainium.exe." TextWrapping="Wrap" Foreground="{DynamicResource Color04B}" Margin="0,6,0,18"/>
-  <TextBlock Text="Compatible CLI executable (optional)" FontWeight="SemiBold" Margin="0,0,0,6"/>
+  <TextBlock Text="Updainium CLI executable (optional)" FontWeight="SemiBold" Margin="0,0,0,6"/>
   <DockPanel><Button x:Name="CliBrowse" DockPanel.Dock="Right" Content="Browse…" Click="BrowseCli" Margin="8,0,0,0"/><TextBox x:Name="Cli" AutomationProperties.Name="Updainium CLI executable path"/></DockPanel>
-  <TextBlock Text="API v1 companion. Automatically discovered beside the GUI. If selecting it manually, keep both executables in the same folder. Only select a trusted build." TextWrapping="Wrap" Foreground="{DynamicResource Color04B}" Margin="0,6,0,18"/>
+  <TextBlock Text="Leave empty to discover the registered installation. For portable use, select updainium-cli.exe from the extracted package. The adjacent Updainium.exe is required. Only select a trusted build." TextWrapping="Wrap" Foreground="{DynamicResource Color04B}" Margin="0,6,0,18"/>
   <Button x:Name="SaveButton" Content="Save settings" Click="Save" HorizontalAlignment="Left"/>
   <TextBlock x:Name="StatusText" TextWrapping="Wrap" Margin="0,10,0,0" AutomationProperties.LiveSetting="Polite"/>
  </StackPanel></ScrollViewer>
