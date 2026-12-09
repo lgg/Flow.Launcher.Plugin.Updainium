@@ -10,7 +10,7 @@ foreach(var bad in new[]{"file:///a","http://github.com/a/b","https://u:p@github
     Check(Command.SourceUrl(bad)==null,"reject unsafe source "+bad);
 Check(Command.SourceUrl("https://gitlab.example.com/group/subgroup/repo")!=null,"self-hosted nested source");
 Check(Command.ValidId("id-1")&&Command.ValidId("-x")&&!Command.ValidId("a/b")&&!Command.ValidId("тест")&&!Command.ValidId(new string('a',129)),"actual upstream ID grammar");
-var caps=Contract.ReadCapabilities("""{"apiVersion":1,"appVersion":"1.6.3","scheme":"updainium","readOnly":["list","updates","status"],"interactive":["open","add","review","refresh"],"directExecutable":true,"portable":true,"requiresConfirmation":["launch","remove"]}""");
+var caps=Contract.ReadCapabilities("""{"apiVersion":1,"appVersion":"1.6.3","scheme":"updainium","readOnly":["list","updates","status"],"interactive":["open","library","add","search","refresh","review","launch","remove","settings"],"directExecutable":true,"portable":true,"requiresConfirmation":["launch","remove"]}""");
 caps.Require("list",true);caps.Require("refresh",false);
 Check(caps.RequiresConfirmation.SetEquals(new[]{"launch","remove"}),"required confirmation capabilities");
 Reject(()=>Contract.ReadCapabilities("""{"apiVersion":1,"appVersion":"1.6.3","scheme":"updainium","directExecutable":true,"portable":true,"readOnly":["list"],"interactive":["remove"],"requiresConfirmation":[]}"""));
@@ -25,6 +25,8 @@ Check(Contract.Filter(catalog.Apps,"standard").Count()==2,"standard filter");
 Check(Contract.Filter(catalog.Apps,"videolan/vlc").Single().Id=="vlc","repository URL filtering");
 Check(catalog.Apps[0].LastCheckedAt==1796803200000L,"timestamp is parsed in milliseconds");
 Reject(()=>Contract.ReadCatalog(fixture.Replace("1796803200000","-1"),"list"));
+Reject(()=>Contract.ReadCatalog(fixture.Replace("\"lastCheckedAt\":1796803200000,",""),"list"));
+Reject(()=>Contract.ReadCapabilities("""{"apiVersion":1,"appVersion":"1.6.3","scheme":"updainium","directExecutable":true,"portable":true,"readOnly":["list","updates","status"],"interactive":["open","launch","remove"],"requiresConfirmation":["launch","remove"]}"""));
 Reject(()=>Contract.ReadCatalog(fixture.Replace("https://github.com/videolan/vlc","https://u:secret@github.com/videolan/vlc"),"list"));
 Reject(()=>Contract.ReadCatalog(fixture.Replace("https://github.com/videolan/vlc","https://private.example.com/videolan/vlc"),"list"));
 Check(Contract.ReadCatalog("""{"apiVersion":1,"state":"missing","total":0,"unknown":0,"updateCount":0,"apps":[]}""","list").State=="missing","missing catalog");
