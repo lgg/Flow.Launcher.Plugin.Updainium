@@ -3,26 +3,30 @@ using System.Text.Json;
 
 namespace Flow.Launcher.Plugin.Updainium;
 
-internal static class SettingsStore
+internal sealed class SettingsStore(string directory)
 {
-    private static string PathName => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "FlowLauncher.Updainium", "settings.json");
-    internal static IntegrationSettings Load()
+    private string PathName=>Path.Combine(directory,"updainium-integration.json");
+    private static string LegacyPath=>Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),"FlowLauncher.Updainium","settings.json");
+    internal IntegrationSettings Load()
     {
-        var path = PathName;
-        if (!File.Exists(path)) return new();
-        if (new FileInfo(path).Length > 32768) throw new FormatException("Plugin settings file is too large.");
-        return JsonSerializer.Deserialize<IntegrationSettings>(File.ReadAllText(path)) ?? new();
+        var path=File.Exists(PathName)?PathName:LegacyPath;
+        if(!File.Exists(path))return new();
+        if(new FileInfo(path).Length>32768)throw new FormatException("Plugin settings file is too large.");
+        using var stream=File.OpenRead(path);
+        var settings=JsonSerializer.Deserialize<IntegrationSettings>(stream)??throw new FormatException("Invalid plugin settings.");
+        return new(settings.GuiPath??"",settings.CliPath??"");
     }
-    internal static void Save(IntegrationSettings settings)
+    internal void Save(IntegrationSettings settings)
     {
-        var path = PathName;
-        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        var temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        var path=PathName;
+        Directory.CreateDirectory(directory);
+        var temp=path+"."+Guid.NewGuid().ToString("N")+".tmp";
         try
         {
-            File.WriteAllText(temp, JsonSerializer.Serialize(settings));
-            File.Move(temp, path, true);
+            using(var stream=new FileStream(temp,FileMode.CreateNew,FileAccess.Write,FileShare.None))
+            {JsonSerializer.Serialize(stream,settings);stream.Flush(true);}
+            File.Move(temp,path,true);
         }
-        finally { if (File.Exists(temp)) File.Delete(temp); }
+        finally{if(File.Exists(temp))File.Delete(temp);}
     }
 }
