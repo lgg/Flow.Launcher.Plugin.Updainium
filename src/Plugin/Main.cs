@@ -72,7 +72,11 @@ public sealed class Main : IAsyncPlugin,ISettingProvider,IResultUpdated,IDisposa
     {
         token.ThrowIfCancellationRequested();
         if(Volatile.Read(ref disposed)!=0)return Task.FromResult(new List<Result>());
-        if(string.IsNullOrWhiteSpace(query.ActionKeyword)||query.ActionKeyword=="*")return Task.FromResult(new List<Result>());
+        if(string.IsNullOrWhiteSpace(query.ActionKeyword)||query.ActionKeyword=="*")
+        {
+            Volatile.Write(ref current,null);
+            return Task.FromResult(new List<Result>());
+        }
         var keyword=query.ActionKeyword;
         if(query.IsReQuery)ClearCache();
         var view=new View(query,token,keyword,Command.Parse(query.Search),Volatile.Read(ref settings));
@@ -159,7 +163,7 @@ public sealed class Main : IAsyncPlugin,ISettingProvider,IResultUpdated,IDisposa
             }
             if(!rows.Any(x=>x.Score==100))rows.Add(Info("No matching applications",updates?"No confirmed updates match; unknown entries may need refresh.":"Change the filter or open the library."));
         }
-        rows.Add(Run(v,cache==null?(verb=="updates"?"Load available updates":"Load applications"):"Reload catalog",
+        rows.Add(Run(v,cache==null?(updates?"Load available updates":"Load applications"):"Reload catalog",
             "Read local Updainium data; no network check.",ct=>ReadCatalog(v.Config,ct),cache==null?100:75));
         rows.Add(Interactive(v,"Open Updainium instead","Open the native Updainium library.",["library"],score:40));
         return rows;
@@ -281,7 +285,7 @@ public sealed class Main : IAsyncPlugin,ISettingProvider,IResultUpdated,IDisposa
         if(Volatile.Read(ref disposed)!=0)return;
         try{context.API.ShowMsgWithButton(title,"Review results",()=>{
             if(Volatile.Read(ref disposed)==0&&ReferenceEquals(Volatile.Read(ref settings),v.Config))
-                context.API.ChangeQuery(v.Keyword+" "+v.Query.Search,true);
+                context.API.ChangeQuery(v.Keyword+" "+v.Query.Search,false);
         },detail);}catch(Exception){Notice(title,detail);}
     }
     private void Log(string message,Exception ex)
@@ -308,7 +312,7 @@ public sealed class Main : IAsyncPlugin,ISettingProvider,IResultUpdated,IDisposa
             var id=args[2];
             var previous=expected.Catalog.Apps.Single(x=>x.Id==id);
             var latest=fresh.Apps.SingleOrDefault(x=>x.Id==id);
-            if(latest==null||latest.Name!=previous.Name||latest.SourceUrl!=previous.SourceUrl)
+            if(latest==null||latest.Name!=previous.Name||latest.SourceUrl!=previous.SourceUrl||latest.Portable!=previous.Portable)
                 throw new InvalidOperationException("The selected application changed or disappeared. Reload the catalog.");
         }
         ct.ThrowIfCancellationRequested();
