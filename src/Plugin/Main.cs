@@ -80,6 +80,7 @@ public sealed class Main : IAsyncPlugin,ISettingProvider,IResultUpdated,IDisposa
             return Task.FromResult(new List<Result>());
         }
         var keyword=query.ActionKeyword;
+        if(query.IsReQuery)ClearCache();
         var view=new View(query,token,keyword,Command.Parse(query.Search),Volatile.Read(ref settings));
         Volatile.Write(ref current,view);
         return Task.FromResult(Build(view));
@@ -301,7 +302,7 @@ public sealed class Main : IAsyncPlugin,ISettingProvider,IResultUpdated,IDisposa
             if(Volatile.Read(ref disposed)==0&&ReferenceEquals(Volatile.Read(ref settings),v.Config))
             {
                 context.API.ShowMainWindow();
-                context.API.ChangeQuery(v.Keyword+" "+v.Query.Search,true);
+                context.API.ChangeQuery(v.Keyword+" "+v.Query.Search,false);
             }
         },detail);}catch(Exception ex){Log("Review notification failed",ex);Notice(title,detail);}
     }
