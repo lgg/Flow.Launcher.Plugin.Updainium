@@ -17,15 +17,14 @@
 - Open, add, check updates, review, launch and remove through Updainium's own interface. No unattended installations or uninstalls.
 - Native light/dark Flow Launcher resources, responsive queries, explicit asynchronous operations, bounded process I/O, safe timeout recovery and stale-query protection.
 - Cached catalog results can be filtered without repeatedly spawning processes; missing and stale statuses remain distinct.
-- Legacy open/add URL compatibility for builds without the CLI.
 
 ## Installation
 
-Requires Windows 10/11, Flow Launcher 2.1.0+ and [Updainium](https://github.com/lgg/Updainium). To use full functionality, install a fork build containing `updainium-cli.exe` next to `updainium.exe`. The plugin targets the API v1 implementation in the fork's portable-management branch; old master builds do not yet provide it.
+Requires Windows 10/11, Flow Launcher 2.1.0+ and [Updainium](https://github.com/lgg/Updainium). Install the current fork build containing `updainium-cli.exe` next to `updainium.exe`, with the complete Windows API v1 contract.
 
 Download the tested ZIP from the latest successful [Actions build](https://github.com/lgg/Flow.Launcher.Plugin.Updainium/actions/workflows/build.yml) artifact, extract the outer Actions archive, and use `pm install <local plugin ZIP path>` in Flow Launcher. Restart Flow Launcher if prompted. [Releases](https://github.com/lgg/Flow.Launcher.Plugin.Updainium/releases) are available when published.
 
-In Flow Launcher Settings → Plugins → Updainium, leave both executable fields empty for automatic discovery of a verified registered Updainium executable. If the registration cannot be verified, select the executable manually. For a portable copy, select its `updainium.exe`; the plugin discovers the adjacent `updainium-cli.exe`. You may explicitly select the CLI in the same directory. Run `upd status` to verify.
+In Flow Launcher Settings → Plugins → Updainium, leave the single CLI path field empty for automatic discovery of a verified registered installation. For a portable or unregistered copy, select its `updainium-cli.exe`. The adjacent GUI is required; keep the entire distribution together. Run `upd status` to verify.
 
 ## Commands
 
@@ -45,13 +44,13 @@ In Flow Launcher Settings → Plugins → Updainium, leave both executable field
 | `upd library` / `upd appsettings` | Native library or settings |
 | `upd status` / `upd settings` | Integration status / plugin settings instructions |
 
-Typing never starts CLI commands. A timed-out process is not considered stopped until its outstanding call has returned; the launcher stays responsive and prevents overlapping requests. Select a result to dispatch an action or load data. Successful catalog reads are retained for 60 seconds for local filtering; explicit Reload reads fresh data. Switching commands never forces Flow back to an old query. Refresh, review, add and removal invalidate cached results. Updainium remains responsible for confirming installation and catalog changes.
+Typing never starts CLI commands. A timed-out process is not considered stopped until its outstanding call has returned; the launcher stays responsive and prevents overlapping requests. Select a result to dispatch an action or load data. One catalog snapshot is shared between list, review and other filtered commands for 60 seconds; explicit Reload reads fresh data. Selected application IDs are revalidated against the current catalog before dispatch. Switching commands never forces Flow back to an old query. Interactive commands and errors invalidate cached results. Updainium remains responsible for confirming installation and catalog changes.
 
 ## Compatibility
 
-The plugin implements the actual [external integration API v1](https://github.com/lgg/Updainium/blob/f19b599664ccdbf783c1c43105c9ceae80a2b7f9/docs/external-integration.md), using capabilities, state, updateState, stale, counts and stable catalog IDs. See [integration details](docs/integration.md).
+The plugin implements the actual [external integration API v1](https://github.com/lgg/Updainium/blob/a4605cf35abe69c0e2f2edfd6231a22ff7f35ef1/docs/external-integration.md), using capabilities, state, updateState, stale, counts and stable catalog IDs. See [integration details](docs/integration.md).
 
-Older Updainium builds without CLI support can open the GUI and add a nonempty repository URL via legacy deep links (subject to the old build's delivery limitations). Other actions clearly report that the CLI is required. Installed and portable Updainium copies currently share a single-instance identity: close another copy before issuing interactive commands to the selected installation. No private catalog files or credentials are read.
+All commands require the complete current CLI contract; no direct GUI invocation or alternate command transport is implemented. Installed and portable Updainium copies currently share a single-instance identity: close another copy before issuing interactive commands to the selected installation. No private catalog files or credentials are read.
 
 ## Development
 
