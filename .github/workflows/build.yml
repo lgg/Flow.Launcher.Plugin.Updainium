@@ -26,7 +26,7 @@ jobs:
       - name: Host and process regression tests
         run: dotnet run --project tests/Host.Tests/Host.Tests.csproj -c Release
       - name: Publish plugin
-        run: dotnet publish src/Plugin/Flow.Launcher.Plugin.Updainium.csproj -c Release -o package
+        run: dotnet publish src/Plugin/Flow.Launcher.Plugin.Updainium.csproj -c Release --no-build -o package
       - name: Validate and package
         shell: pwsh
         run: |
@@ -39,6 +39,10 @@ jobs:
             if (-not (Test-Path -LiteralPath (Join-Path package $item) -PathType Leaf)) { throw "Missing $item" }
           }
           if (Test-Path package/Flow.Launcher.Plugin.dll) { throw 'Host API must not be bundled' }
+          $packed = Get-Content src/Plugin/plugin.json -Raw | ConvertFrom-Json
+          if ($packed.ID -cne $manifest.ID -or $packed.Version -cne $manifest.Version) { throw 'Packaged manifest mismatch' }
+          $dllVersion = [Reflection.AssemblyName]::GetAssemblyName((Resolve-Path (Join-Path package $manifest.ExecuteFileName)).Path).Version
+          if ($dllVersion.ToString(3) -cne $manifest.Version) { throw 'Assembly version mismatch' }
           New-Item -ItemType Directory -Force output | Out-Null
           $zip = 'output/Flow.Launcher.Plugin.Updainium.zip'
           Compress-Archive -Path 'package/*' -DestinationPath $zip -Force
