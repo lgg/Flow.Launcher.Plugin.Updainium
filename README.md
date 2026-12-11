@@ -25,7 +25,7 @@
 ---
 
 <div align="center">
-  <p><strong>Quick installation</strong></p>
+  <p><a id="quick-installation"></a><strong>Quick installation</strong></p>
   <p>Requires <a href="https://github.com/lgg/Updainium">Updainium</a> 1.7.0+ with Windows API v1.</p>
   <p>Open Flow Launcher, paste the command below and select the install result.</p>
 </div>
@@ -160,25 +160,38 @@ Typing never starts CLI commands; select a result to run an action. Catalog resu
 
 <h2 align="center">Installation</h2>
 
-Requires Windows 10/11, Flow Launcher 2.1.4+ and [Updainium](https://github.com/lgg/Updainium). Install Updainium **1.7.0 or newer stable build with the complete Windows API v1 contract**, containing `updainium-cli.exe` next to `updainium.exe`. The current integration is verified against the fork's `master`.
+**Requirements:** Windows 10/11, Flow Launcher **2.1.4+** and [Updainium](https://github.com/lgg/Updainium) **1.7.0+** (stable build with Windows API v1).
 
-Download `Flow.Launcher.Plugin.Updainium.zip` from [the latest release](https://github.com/lgg/Flow.Launcher.Plugin.Updainium/releases/latest) and install it with `pm install <local plugin ZIP path>` in Flow Launcher. Restart Flow Launcher if prompted. A successful version bump on master publishes the exact tested ZIP and SHA-256 checksum.
+1. Download the [latest plugin ZIP](https://github.com/lgg/Flow.Launcher.Plugin.Updainium/releases/latest/download/Flow.Launcher.Plugin.Updainium.zip).
+2. Keep the ZIP intact and open Flow Launcher.
+3. Enter `pm install` followed by the ZIP's local path, then select the install result. Restart Flow Launcher if prompted.
 
-In Flow Launcher Settings → Plugins → Updainium, leave the single CLI path field empty for automatic discovery of a verified registered installation. For a portable or unregistered copy, select its `updainium-cli.exe`. The adjacent GUI is required; keep the entire distribution together. Run `upd status` to verify.
+Alternatively, use either command in [Quick installation](#quick-installation).
+
+### Configuration
+
+Open **Flow Launcher Settings → Plugins → Updainium**.
+
+- **Installed copy:** leave the CLI path empty for automatic discovery.
+- **Portable or unregistered copy:** select `updainium-cli.exe` manually.
+
+Keep `updainium-cli.exe` and `updainium.exe` together in the original distribution. Run `upd status` to verify the connection.
 
 ---
 
 <h2 align="center">Compatibility</h2>
 
-The plugin uses [external integration API v1](https://github.com/lgg/Updainium/blob/2138c52cef3759fae8209bef1c6dbacc210b5970/docs/external-integration.md), Flow Launcher SDK 5.3.2 and the host's .NET 9 framework.
+- Requires the complete [Updainium Windows API v1](https://github.com/lgg/Updainium/blob/2138c52cef3759fae8209bef1c6dbacc210b5970/docs/external-integration.md) contract and the schema-1 marker for portable copies.
+- Installed and portable copies share a single-instance identity. Close the other copy before using the selected installation.
+- Uses Flow Launcher SDK 5.3.2 and .NET 9. No private catalog files or credentials are read.
 
-A complete CLI contract and the current schema-1 marker for portable copies are required. Installed and portable Updainium copies share a single-instance identity; close the other copy before dispatching actions. No private catalog files or credentials are read. See [integration details](docs/integration.md) for the full contract.
+See [integration details](docs/integration.md) for the full contract and verified source revision.
 
 ---
 
 <h2 align="center">Development</h2>
 
-.NET 9 SDK and Windows required for the WPF plugin and host tests.
+**Requirements:** Windows and .NET 9 SDK.
 
 ```powershell
 dotnet run --project tests/Core.Tests/Core.Tests.csproj -c Release
@@ -186,7 +199,10 @@ dotnet run --project tests/Host.Tests/Host.Tests.csproj -c Release
 dotnet publish src/Plugin/Flow.Launcher.Plugin.Updainium.csproj -c Release -o package
 ```
 
-Package the contents of `package/`, not the enclosing directory. The host API assembly must not be included. CI validates the manifest, runs core/host/process regression tests and produces the tested ZIP plus SHA-256. A master version bump publishes verified draft assets only after all checks pass. See [manual Windows verification](docs/testing.md).
+- **Packaging:** ZIP the contents of `package/`, excluding the host API assembly.
+- **Releases:** CI validates the manifest, runs regression tests and publishes the verified ZIP and SHA-256 checksum on a successful master version bump.
+
+See [manual Windows verification](docs/testing.md).
 
 ---
 
